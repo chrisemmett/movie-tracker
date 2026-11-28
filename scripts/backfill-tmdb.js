@@ -5,7 +5,8 @@
  * Titles saved while the app used OMDB have an IMDb id and an IMDb score but
  * no TMDB score, so the stats average would mix two scales. This resolves each
  * one to TMDB (by its stored tmdb_id, else via TMDB's /find on imdb_id) and
- * writes back tmdb_id, tmdb_rating, tmdb_raw and a TMDB entry in `ratings`.
+ * writes back tmdb_id, tmdb_rating, tmdb_raw and a TMDB entry in `ratings`,
+ * then removes every OMDB-era score (IMDb, Rotten Tomatoes, Metacritic).
  * Same logic as Settings → "Recalculate stats" (see src/rescore.js).
  *
  * Usage (inside the app container, which has DB env + TMDB_API_KEY):
@@ -19,7 +20,7 @@
 require('dotenv').config();
 
 const { getPool } = require('../src/db');
-const { summarize, rescoreFromTmdb } = require('../src/rescore');
+const { summarize, rescoreFromTmdb, stripLegacyScores } = require('../src/rescore');
 
 const args = process.argv.slice(2);
 const DRY_RUN = args.includes('--dry-run');
@@ -33,12 +34,13 @@ async function main() {
     `Collection: ${total} titles, ${missing} missing a TMDB score, ` +
     `${fixable} of those have a TMDB or IMDb id to look up.`
   );
-  if (!fixable) {
-    console.log('Nothing to backfill. Done.');
-    return pool.end();
-  }
   if (DRY_RUN) {
     console.log('--dry-run: no TMDB calls or writes performed.');
+    return pool.end();
+  }
+  if (!fixable) {
+    const cleared = await stripLegacyScores(pool);
+    console.log(`Nothing to rescore. Removed old OMDb scores from ${cleared} titles. Done.`);
     return pool.end();
   }
 
@@ -53,8 +55,10 @@ async function main() {
       else console.warn(`${tag} — lookup failed: ${info}`);
     },
   });
+  const cleared = remaining ? 0 : await stripLegacyScores(pool);
   console.log(
-    `\nDone. ${fixed} scored, ${stillEmpty} had no TMDB score, ${failed} failed.` +
+    `\nDone. ${fixed} scored, ${stillEmpty} had no TMDB score, ${failed} failed, ` +
+    `old OMDb scores removed from ${cleared} titles.` +
     (remaining ? ` (${remaining} left — re-run to continue.)` : '')
   );
   await pool.end();

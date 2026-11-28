@@ -122,19 +122,11 @@ configured. Backend is CommonJS; frontend is a hand-written IIFE.
 - **No ORM, no external migration tool.** When you add a column, add it to
   `ADDED_COLUMNS` so existing deployments pick it up on next boot. Document
   the column in §5 below. New indexes go in `ADDED_INDEXES` the same way.
-- `ensureColumns()` also carries a small set of **idempotent data-repair
-  passes** for the legacy `imdb_rating` column (OMDB era; now only the
-  fallback score for titles TMDB can't rate — see §5.1). In order:
-  (a) backfill from `omdb_raw.imdbRating` for rows that have an archived
-  payload but no column value; (b) **promote the IMDb score from the
-  `ratings` JSON array** (`source: "IMDb"`, value like `"6.2/10"`) into the
-  column for rows whose score only ever made it into the array, so the
-  client's array-fallback in `discScore()` is no longer the *only* way
-  the score is visible; (c) normalize leftover `''` / `'N/A'` to `NULL` so
-  a naive `SELECT AVG(imdb_rating)` doesn't coerce those rows to zero and
-  drag the SQL mean below the UI's average. The same rescue + null-out runs
-  on every `/api/maintenance/recalculate-stats` invocation (see §4.5) so
-  the data can be repaired without a restart.
+- `ensureColumns()` also normalizes leftover `''` / `'N/A'` in the legacy
+  `imdb_rating` column to `NULL`. The OMDB-era boot passes that promoted IMDb
+  scores from `omdb_raw` / the `ratings` array into `imdb_rating` were removed:
+  Recalculate stats now deletes those scores (§4.3a), and re-promoting them on
+  every boot would undo it.
 
 ### 4.3 `src/tmdb.js` — TMDB client
 
@@ -177,12 +169,21 @@ configured. Backend is CommonJS; frontend is a hand-written IIFE.
 `rescoreFromTmdb(pool, { limit, delayMs, onRow })` walks the fixable rows,
 resolves each to TMDB (stored `tmdb_id`, else `findByImdb(imdb_id)`), and
 writes `tmdb_id`, `tmdb_rating`, `tmdb_raw`, fills a blank `imdb_id`, and
-replaces any TMDB entry in `ratings` (legacy IMDb / Rotten Tomatoes /
-Metacritic entries are kept). A matched title with no TMDB votes just gets its
+replaces any TMDB entry in `ratings`. A matched title with no TMDB votes just gets its
 `tmdb_id` stored so the next run skips the `/find`. Rate-limited by
 `BACKFILL_DELAY_MS` (default 150 ms). Returns `{ fixed, stillEmpty, failed,
-remaining }`. Used by the maintenance route (§4.5) and
-`scripts/backfill-tmdb.js` (§7.3).
+remaining }`.
+
+`stripLegacyScores(pool)` removes OMDB-era scores from **every** row: keeps
+only TMDB entries in `ratings` (dropping IMDb, Rotten Tomatoes and
+Metacritic), and sets `imdb_rating` and `omdb_raw` (the archived OMDB payload,
+which also carries those scores) to `NULL`. `imdb_id` is kept because it's an
+identifier used to match titles on TMDB. Idempotent; returns the number of
+rows it changed. This is a one-way change:
+take a backup (§7.3) first if you might want the old scores back.
+
+Both are used by the maintenance route (§4.5) and `scripts/backfill-tmdb.js`
+(§7.3), rescore first, then strip.
 
 ### 4.4 `src/upload.js` — image handling
 
@@ -207,7 +208,7 @@ remaining }`. Used by the maintenance route (§4.5) and
 | GET    | `/api/tmdb/search?q=&type=&y=` | proxied TMDB search (`type` ∈ `movie`, `series`; optional 4-digit `y` year); returns `{ results, totalResults }` |
 | GET    | `/api/tmdb/detail/:kind/:id`  | proxied TMDB detail (`kind` ∈ `movie`, `tv`)      |
 | GET    | `/api/tmdb/imdb/:imdbID`      | TMDB detail by IMDb id (`tt…`), via `/find`; `404` if TMDB doesn't know it |
-| POST   | `/api/maintenance/recalculate-stats` | in-app counterpart to `scripts/backfill-tmdb.js`. Runs two passes: (1) **rescue** — offline tidy-up of the legacy IMDb scores: promote the IMDb value from the `ratings` JSON array into `imdb_rating` and null out leftover `''` / `'N/A'`; (2) **rescore** — `rescoreFromTmdb()` (§4.3a) for every title missing a TMDB score. Returns `{ total, missing, fixable, rescued, fixed, stillEmpty, failed }`. Surfaced by the Settings modal's "Recalculate stats" button. |
+| POST   | `/api/maintenance/recalculate-stats` | in-app counterpart to `scripts/backfill-tmdb.js`. Runs two passes: (1) **rescore** — `rescoreFromTmdb()` (§4.3a) for every title missing a TMDB score; (2) **strip** — `stripLegacyScores()` removes IMDb, Rotten Tomatoes and Metacritic scores (and `omdb_raw`) from every row. Returns `{ total, missing, fixable, fixed, stillEmpty, failed, cleared }`. Surfaced by the Settings modal's "Recalculate stats" button. |
 
 The list route ships the **entire collection** on every page load, so it
 projects an explicit column list (`LIST_COLUMNS`) instead of `SELECT *`. The
@@ -278,11 +279,11 @@ The whole app is one table. Each row is one physical disc.
 | `rated`       | VARCHAR(32)         | US certification (MPAA / TV parental guideline)         |
 | `language`    | VARCHAR(255)        |                                                         |
 | `country`     | VARCHAR(255)        |                                                         |
-| `imdb_rating` | VARCHAR(16)         | legacy IMDb score, e.g. "8.2"; OMDB-era rows only, no longer written for new titles |
+| `imdb_rating` | VARCHAR(16)         | legacy IMDb score from OMDB-era rows; not written for new titles, cleared by Recalculate stats |
 | `tmdb_rating` | VARCHAR(16)         | TMDB user score, e.g. "8.2"; the score the stats use    |
-| `ratings`     | JSON                | array of `{ source, value }` — `TMDB` for new titles; OMDB-era rows also keep IMDb / RT / Metacritic |
+| `ratings`     | JSON                | array of `{ source, value }` — `TMDB` only; OMDB-era rows may also hold IMDb / Rotten Tomatoes / Metacritic until Recalculate stats removes them |
 | `tmdb_raw`    | JSON                | archived raw TMDB response                              |
-| `omdb_raw`    | JSON                | archived raw OMDB response (OMDB-era rows; not written) |
+| `omdb_raw`    | JSON                | archived raw OMDB response (OMDB-era rows; not written; cleared by Recalculate stats) |
 | `created_at`  | TIMESTAMP           | defaults to now                                         |
 | `updated_at`  | TIMESTAMP           | auto-updates                                            |
 
@@ -394,7 +395,10 @@ The whole frontend is one IIFE with no framework. Key pieces:
 - **Edit flow**: loads the disc, populates the same form, sends a PUT with
   multipart body (image optional).
 - **Detail modal**: read-only metadata, ripped toggle, edit & inline-confirm
-  delete. For Apple TV-only titles (`!isRippable(d)`) the ripped toggle is
+  delete. The `.ratings-row` always leads with the TMDB score, built from the
+  dedicated `tmdbRating` field (`"8.2/10"` over `TMDB`) so it shows even when
+  the `ratings` array predates it. TMDB is the only source shown: leftover
+  IMDb / Rotten Tomatoes / Metacritic entries in the array are ignored. For Apple TV-only titles (`!isRippable(d)`) the ripped toggle is
   replaced with a non-interactive `.rip-blocked` notice ("Can't be ripped to
   Plex — Apple TV is digital-only.") in the Apple TV violet accent, since
   digital-only titles can't be ripped. The dialog is a fixed size (`.dialog` has a set `height`, not a
@@ -468,9 +472,10 @@ The whole frontend is one IIFE with no framework. Key pieces:
   feeds it. Every rating figure (average tile, histogram, "Top rated") scores
   each disc via `discScore()`: the TMDB score (`tmdbRating`) if present, else
   the legacy IMDb score (`imdbRating`, then the IMDb entry in `ratings`) for
-  OMDB-era titles not yet rescored. Labels read "TMDB" (`/ 10 TMDB`, `TMDB
-  RATING SPREAD`, `x.y TMDB`); until Recalculate stats has run, the average
-  can mix both scales.
+  OMDB-era titles not yet recalculated. Labels read "TMDB" (`/ 10 TMDB`,
+  `TMDB RATING SPREAD`, `x.y TMDB`); until Recalculate stats has run, the
+  average can mix both scales. Afterwards the IMDb fallback finds nothing,
+  because the strip pass has removed those scores.
   - **Intro band**: mono eyebrow, an H1 hero title, a one-sentence blurb
     derived from the live count + year span, and a `SYNCED · MON D YYYY`
     chip (today's date, rendered at view time).
@@ -526,8 +531,8 @@ The whole frontend is one IIFE with no framework. Key pieces:
     from `renderContent()` after mounting) flips them to the real value
     on a double-rAF so the CSS transitions animate them up. A title is
   counted in the rating figures as long as `discScore()` finds any score;
-  OMDB-era titles with neither a TMDB nor an IMDb score stay uncounted until
-  Recalculate stats / `scripts/backfill-tmdb.js` rescores them (see §7.3). The
+  titles without a TMDB score (not found on TMDB, or no votes yet) stay
+  uncounted (see §7.3). The
   Plex-status figures (the "Ripped to Plex" headline stat and the "Plex
   status" panel) only count *rippable* titles: Apple TV is digital-only and
   can't be ripped, so titles held solely in the Apple TV format are excluded
@@ -567,8 +572,11 @@ The whole frontend is one IIFE with no framework. Key pieces:
   — the in-app counterpart to `scripts/backfill-tmdb.js` for hosts where
   shell access into the container isn't easy. While the request is in
   flight the button disables itself and `state.recalc.running` drives a
-  spinner; on completion the server's `{ fixed, stillEmpty, failed }`
-  summary is rendered and `loadDiscs()` is called so the stats page sees
+  spinner; on completion the server's `{ fixed, stillEmpty, failed, cleared }`
+  summary is rendered (titles scored from TMDB, not found / unrated on TMDB,
+  failed lookups, titles cleared of old scores). The help text names TMDB as
+  the score source and says the old IMDb / Rotten Tomatoes / Metacritic
+  (OMDb) scores are removed, and `loadDiscs()` is called so the stats page sees
   the freshly-scored titles immediately. Closing the modal mid-run does
   not cancel the server-side work — the result lands in
   `state.recalc.result` either way and reopening the modal surfaces it.
@@ -647,7 +655,8 @@ restarts but are erased by `docker compose down -v` or `docker volume rm`.
 - `scripts/restore.sh <dir>` restores both, prompting before overwriting.
 - `scripts/backfill-tmdb.js` (also `npm run backfill-tmdb`) is the CLI form of
   Settings → Recalculate stats: it runs `rescoreFromTmdb()` (§4.3a) so titles
-  saved while the app used OMDB get a TMDB score via their `imdb_id`. Run it
+  saved while the app used OMDB get a TMDB score via their `imdb_id`, then
+  `stripLegacyScores()` (skipped while a `--limit` run leaves rows to do). Run it
   inside the `app` container so it inherits the DB env and `TMDB_API_KEY`.
   Idempotent and rate-limited (`BACKFILL_DELAY_MS`, default 150 ms); supports
   `--dry-run` and `--limit N`. (It replaces `scripts/backfill-omdb.js`.)
@@ -726,7 +735,12 @@ When you add a feature:
 
 ---
 
-*Last revised: 2026-11-28 (Metadata source moved from OMDB to TMDB.
+*Last revised: 2026-11-28 (Recalculate stats now also strips every OMDB-era
+score, IMDb, Rotten Tomatoes and Metacritic (`ratings` entries, `imdb_rating`,
+`omdb_raw`), via `stripLegacyScores()`; the detail modal shows TMDB only; the boot passes that promoted
+IMDb scores were removed so they can't come back; the detail modal's ratings
+row always leads with the TMDB score from `tmdbRating`; Settings copy names
+TMDB as the source. Previous: metadata source moved from OMDB to TMDB.
 New `src/tmdb.js` (search, detail with appended credits/certifications/external
 ids, IMDb-id `/find`) replaces `src/omdb.js`; `TMDB_API_KEY` (v3 key or v4
 read token) replaces `OMDB_API_KEY`. Routes moved from `/api/omdb/*` to
