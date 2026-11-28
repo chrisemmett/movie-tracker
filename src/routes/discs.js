@@ -1,27 +1,28 @@
 const express = require('express');
 const { getPool } = require('../db');
-const omdb = require('../omdb');
+const tmdb = require('../tmdb');
+const { summarize, rescoreFromTmdb } = require('../rescore');
 const { upload, removeImage, downloadImage } = require('../upload');
 
 const router = express.Router();
 
 const FORMATS = ['bluray', 'uhd', 'appletv'];
-// OMDB title-search types we expose to the client.
+// Title-search types we expose to the client ('series' maps to TMDB's 'tv').
 const SEARCH_TYPES = ['movie', 'series'];
 
 const CODE_PREFIX = { bluray: 'BD', uhd: 'UHD', appletv: 'ATV' };
 
 // Columns the list route projects — exactly the fields `toDisc()` reads. The
 // whole collection is shipped on every page load, so we avoid `SELECT *`: it
-// would also pull `omdb_raw` (a full archived OMDB response, kilobytes per row
-// and never sent to the client) plus other detail-only columns
+// would also pull `tmdb_raw` / `omdb_raw` (full archived API responses,
+// kilobytes per row and never sent to the client) plus other detail-only columns
 // (`writer`, `released`, `language`, `country`, `updated_at`).
 // At ~2000 rows that trims megabytes off the DB→Node transfer.
 const LIST_COLUMNS = [
   'id', 'code', 'created_at', 'title', 'sort_title', 'year', 'format',
   'formats', 'studio', 'distributor', 'ripped', 'image_file', 'poster_url',
   'director', 'actors', 'plot', 'genre', 'runtime', 'rated', 'ratings',
-  'imdb_rating', 'imdb_id',
+  'imdb_rating', 'imdb_id', 'tmdb_rating', 'tmdb_id',
 ].join(', ');
 
 function genCode(format, n) {
@@ -111,6 +112,8 @@ function toDisc(row) {
     ratings: parseRatings(row.ratings),
     imdbRating: row.imdb_rating || '',
     imdbID: row.imdb_id || '',
+    tmdbRating: row.tmdb_rating || '',
+    tmdbID: row.tmdb_id || '',
   };
 }
 
@@ -141,28 +144,45 @@ function bodyToColumns(b) {
     rated: (b.rated || '').trim() || null,
     imdb_rating: (b.imdbRating || '').trim() || null,
     imdb_id: (b.imdbID || '').trim() || null,
+    tmdb_rating: (b.tmdbRating || '').trim() || null,
+    tmdb_id: /^(movie|tv)\/\d+$/.test((b.tmdbID || '').trim()) ? b.tmdbID.trim() : null,
     poster_url: (b.poster || '').trim() || null,
     ratings: JSON.stringify(parseRatings(b.ratings)),
   };
 }
 
-// ---- OMDB lookup endpoints (proxied so the API key stays server-side) ----
+// ---- TMDB lookup endpoints (proxied so the API key stays server-side) ----
 
-router.get('/api/omdb/search', async (req, res) => {
+router.get('/api/tmdb/search', async (req, res) => {
   try {
     const type = SEARCH_TYPES.includes(req.query.type) ? req.query.type : 'movie';
-    // Optional 4-digit year narrows the OMDB search; ignore anything else.
+    // Optional 4-digit year narrows the TMDB search; ignore anything else.
     const year = /^\d{4}$/.test(String(req.query.y || '').trim()) ? req.query.y.trim() : undefined;
-    const { results, total } = await omdb.search(req.query.q || '', { type, year });
+    const { results, total } = await tmdb.search(req.query.q || '', { type, year });
     res.json({ results, totalResults: total });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message, code: err.code });
   }
 });
 
-router.get('/api/omdb/detail/:imdbID', async (req, res) => {
+// `:kind` is 'movie' or 'tv'; together with `:id` it forms the disc's tmdb_id.
+router.get('/api/tmdb/detail/:kind/:id', async (req, res) => {
   try {
-    res.json(await omdb.detail(req.params.imdbID));
+    res.json(await tmdb.detail(`${req.params.kind}/${req.params.id}`));
+  } catch (err) {
+    res.status(err.status || 500).json({ error: err.message });
+  }
+});
+
+// Direct lookup by IMDb id ("tt0133093") — resolves via TMDB's /find.
+router.get('/api/tmdb/imdb/:imdbID', async (req, res) => {
+  try {
+    if (!/^tt\d+$/i.test(req.params.imdbID)) {
+      return res.status(400).json({ error: 'Not an IMDb id' });
+    }
+    const key = await tmdb.findByImdb(req.params.imdbID.toLowerCase());
+    if (!key) return res.status(404).json({ error: 'TMDB has no title with that IMDb id' });
+    res.json(await tmdb.detail(key));
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
@@ -208,7 +228,7 @@ router.post('/api/discs', upload.single('image'), async (req, res, next) => {
         duplicateTitle: dup.title,
       });
     }
-    // An uploaded file wins; otherwise copy the OMDB poster locally so we're
+    // An uploaded file wins; otherwise copy the TMDB poster locally so we're
     // not reliant on the external host.
     if (req.file) {
       data.image_file = req.file.filename;
@@ -256,7 +276,7 @@ router.put('/api/discs/:id', upload.single('image'), async (req, res, next) => {
       });
     }
     // New upload replaces the cover; otherwise, if there's no local image yet,
-    // copy the OMDB poster locally so old discs migrate off the external host.
+    // copy the TMDB poster locally so old discs migrate off the external host.
     if (req.file) {
       data.image_file = req.file.filename;
     } else if (!existing.image_file && data.poster_url) {
@@ -292,36 +312,18 @@ router.patch('/api/discs/:id/ripped', async (req, res, next) => {
   }
 });
 
-// Identifies rows whose IMDb score the stats page can't see — neither the
-// dedicated `imdb_rating` column nor an IMDb entry in the `ratings` array
-// carries a usable number. Mirrors the client's `discImdbScore()` and the
-// `NEEDS_BACKFILL` filter in `scripts/backfill-omdb.js`.
-const NEEDS_BACKFILL_SQL = `
-  (imdb_rating IS NULL OR TRIM(imdb_rating) IN ('', 'N/A'))
-  AND (
-    ratings IS NULL
-    OR JSON_LENGTH(ratings) = 0
-    OR JSON_SEARCH(LOWER(ratings), 'one', '%imdb%', NULL, '$[*].source') IS NULL
-  )
-`;
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-// On-demand counterpart to `scripts/backfill-omdb.js`: find rows whose IMDb
-// score went missing (the stats page can't average a title without one),
-// re-fetch each from OMDB by `imdb_id`, and write back `imdb_rating`,
-// `ratings`, and `omdb_raw`. Idempotent — safe to run repeatedly — and
-// rate-limited via `BACKFILL_DELAY_MS` (default 150 ms). Returns a summary
-// the Settings page surfaces to the user.
+// On-demand counterpart to `scripts/backfill-tmdb.js`. Two passes:
+//  1. Offline tidy-up of legacy IMDb scores (kept as the fallback score for
+//     titles TMDB can't rate): promote any IMDb value stashed in the `ratings`
+//     JSON into `imdb_rating`, and null out '' / 'N/A'.
+//  2. Rescore every title missing a TMDB score from TMDB (see src/rescore.js),
+//     so the stats average sits on one scale. Rate-limited via
+//     `BACKFILL_DELAY_MS` (default 150 ms).
+// Idempotent. Returns a summary the Settings page surfaces to the user.
 router.post('/api/maintenance/recalculate-stats', async (req, res, next) => {
   try {
     const pool = getPool();
 
-    // Free rescue first: many rows that look "missing a score" actually
-    // carry one in the `ratings` JSON (under source: "IMDb") — early inserts
-    // only ever wrote the array. Promote that value into the dedicated
-    // `imdb_rating` column so the UI and a naive SQL AVG agree. No OMDB call
-    // needed, idempotent.
     const [rescueResult] = await pool.query(
       `UPDATE movies
           SET imdb_rating = SUBSTRING_INDEX(
@@ -341,60 +343,17 @@ router.post('/api/maintenance/recalculate-stats', async (req, res, next) => {
           AND JSON_SEARCH(LOWER(ratings), 'one', '%imdb%', NULL, '$[*].source') IS NOT NULL`
     );
     const rescued = rescueResult.affectedRows || 0;
-
-    // Null out leftover '' / 'N/A' so SELECT AVG(imdb_rating) returns the
-    // same number the stats page does instead of treating them as zeros.
     await pool.query(
       `UPDATE movies
           SET imdb_rating = NULL
         WHERE TRIM(IFNULL(imdb_rating, '')) IN ('', 'N/A')`
     );
 
-    const [[summary]] = await pool.query(
-      `SELECT
-         COUNT(*) AS total,
-         SUM(CASE WHEN ${NEEDS_BACKFILL_SQL} THEN 1 ELSE 0 END) AS missing,
-         SUM(CASE WHEN (${NEEDS_BACKFILL_SQL})
-                   AND imdb_id IS NOT NULL AND TRIM(imdb_id) <> ''
-                  THEN 1 ELSE 0 END) AS fixable
-       FROM movies`
-    );
-    const total = Number(summary.total) || 0;
-    const missing = Number(summary.missing) || 0;
-    const fixable = Number(summary.fixable) || 0;
+    const { total, missing, fixable } = await summarize(pool);
     if (!fixable) {
       return res.json({ total, missing, fixable, rescued, fixed: 0, stillEmpty: 0, failed: 0 });
     }
-
-    const [rows] = await pool.query(
-      `SELECT id, imdb_id FROM movies
-        WHERE (${NEEDS_BACKFILL_SQL})
-          AND imdb_id IS NOT NULL AND TRIM(imdb_id) <> ''
-        ORDER BY id`
-    );
-    const DELAY_MS = Number(process.env.BACKFILL_DELAY_MS || 150);
-    let fixed = 0;
-    let stillEmpty = 0;
-    let failed = 0;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      try {
-        const d = await omdb.detail(row.imdb_id);
-        const score = (d.imdb_rating || '').trim();
-        if (!score || score === 'N/A') {
-          stillEmpty++;
-        } else {
-          await pool.query(
-            'UPDATE movies SET imdb_rating = ?, ratings = ?, omdb_raw = ? WHERE id = ?',
-            [score, JSON.stringify(d.ratings || []), JSON.stringify(d.omdb_raw || null), row.id]
-          );
-          fixed++;
-        }
-      } catch (err) {
-        failed++;
-      }
-      if (i < rows.length - 1) await sleep(DELAY_MS);
-    }
+    const { fixed, stillEmpty, failed } = await rescoreFromTmdb(pool);
     res.json({ total, missing, fixable, rescued, fixed, stillEmpty, failed });
   } catch (err) {
     next(err);

@@ -1,13 +1,13 @@
 {
   "name": "movie-tracker",
   "version": "1.0.0",
-  "description": "Self-hosted tracker for a Blu-ray / UHD disc collection with OMDB enrichment",
+  "description": "Self-hosted tracker for a Blu-ray / UHD disc collection with TMDB enrichment",
   "main": "src/server.js",
   "type": "commonjs",
   "scripts": {
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
-    "backfill-omdb": "node scripts/backfill-omdb.js"
+    "backfill-tmdb": "node scripts/backfill-tmdb.js"
   },
   "engines": {
     "node": ">=18"
