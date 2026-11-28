@@ -157,8 +157,8 @@ async function detail(tmdbID) {
 }
 
 // Resolve an IMDb id ("tt0133093") to TMDB's "<kind>/<id>" key, or null if
-// TMDB doesn't know it. Used for direct IMDb-ID lookups from the search box
-// and to rescore titles saved back when the app used OMDB.
+// TMDB doesn't know it. Used to rescore titles saved back when the app used
+// OMDB (they have an imdb_id but no tmdb_id).
 async function findByImdb(imdbID) {
   const data = await request(`/find/${encodeURIComponent(imdbID)}`, {
     external_source: 'imdb_id',

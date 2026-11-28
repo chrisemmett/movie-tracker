@@ -157,7 +157,7 @@ configured. Backend is CommonJS; frontend is a hand-written IIFE.
   `[{ source: 'TMDB', value: '8.2/10' }]`. The raw payload comes back as
   `tmdb_raw` for archival.
 - `findByImdb(imdbID)` → `"<kind>/<id>"` or `null` via `/find/{id}?external_source=imdb_id`.
-  Backs the search box's IMDb-ID lookup and the rescore of OMDB-era titles.
+  Backs the rescore of OMDB-era titles (they have an `imdb_id` but no `tmdb_id`).
 - TMDB has no "too many results" refusal (unlike OMDB), so there is no
   special error code; broad searches just return their top 20.
 - TMDB's terms require attribution; the README carries the standard notice.
@@ -207,7 +207,6 @@ Both are used by the maintenance route (§4.5) and `scripts/backfill-tmdb.js`
 | DELETE | `/api/discs/:id`              | delete the row and its uploaded image            |
 | GET    | `/api/tmdb/search?q=&type=&y=` | proxied TMDB search (`type` ∈ `movie`, `series`; optional 4-digit `y` year); returns `{ results, totalResults }` |
 | GET    | `/api/tmdb/detail/:kind/:id`  | proxied TMDB detail (`kind` ∈ `movie`, `tv`)      |
-| GET    | `/api/tmdb/imdb/:imdbID`      | TMDB detail by IMDb id (`tt…`), via `/find`; `404` if TMDB doesn't know it |
 | POST   | `/api/maintenance/recalculate-stats` | in-app counterpart to `scripts/backfill-tmdb.js`. Runs two passes: (1) **rescore** — `rescoreFromTmdb()` (§4.3a) for every title missing a TMDB score; (2) **strip** — `stripLegacyScores()` removes IMDb, Rotten Tomatoes and Metacritic scores (and `omdb_raw`) from every row. Returns `{ total, missing, fixable, fixed, stillEmpty, failed, cleared }`. Surfaced by the Settings modal's "Recalculate stats" button. |
 
 The list route ships the **entire collection** on every page load, so it
@@ -362,12 +361,16 @@ The whole frontend is one IIFE with no framework. Key pieces:
   value. TMDB returns the top 20 results per page and the server also returns
   `totalResults`; when that exceeds the number shown, a `.results-note` line
   above the list ("Showing the top N of M matches — add a year to narrow it
-  down") nudges the user to use the year field. The search box doubles as an
-  IMDb-ID lookup: a query matching `^tt\d+$` skips the title search and goes
-  straight to `/api/tmdb/imdb/:imdbID` (`lookupByImdb()` →
-  `applyDetailToForm()` → details step). When a title search returns no
-  matches, an `.imdb-hint` block renders below "No matches found." pointing the
-  user at that IMDb-ID escape hatch. Result rows and the detail fetch are keyed
+  down") nudges the user to use the year field. The search box doubles as a
+  TMDB-ID lookup (`parseTmdbRef()`): a themoviedb.org link
+  (`…/movie/603-the-matrix`, `…/tv/1399-…`) or a `movie/603` / `tv/1399` key
+  skips the title search and goes straight to the detail proxy
+  (`lookupByTmdb()` → `applyDetailToForm()` → details step). A bare number is
+  ambiguous (it may be a TMDB ID or a title like "1917"), so it runs the title
+  search **and** a detail lookup of that ID for the selected type (`movie` or
+  `tv`) in parallel; an ID hit is listed first, de-duplicated against the title
+  results. When a title search returns no matches, an `.id-hint` block renders
+  below "No matches found." pointing the user at that TMDB-ID escape hatch. Result rows and the detail fetch are keyed
   by `tmdbID`; `tmdbDetailUrl()` splits `movie/603` into the
   `/api/tmdb/detail/:kind/:id` path. The search inputs are `#tmdbSearch` /
   `#tmdbYear`. Search state lives in `searchQuery`,
@@ -734,7 +737,10 @@ When you add a feature:
 
 ---
 
-*Last revised: 2026-11-28 (Settings → Maintenance copy trimmed to one
+*Last revised: 2026-11-28 (Add-flow search box now takes a title or a TMDB
+ID / themoviedb.org link instead of an IMDb ID (`parseTmdbRef()`,
+`lookupByTmdb()`, `.id-hint`); the `/api/tmdb/imdb/:imdbID` route was removed.
+Previous: Settings → Maintenance copy trimmed to one
 TMDB-only sentence and the result summary no longer mentions removed legacy
 scores. Previous: Recalculate stats now also strips every OMDB-era
 score, IMDb, Rotten Tomatoes and Metacritic (`ratings` entries, `imdb_rating`,
