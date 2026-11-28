@@ -573,10 +573,9 @@ The whole frontend is one IIFE with no framework. Key pieces:
   shell access into the container isn't easy. While the request is in
   flight the button disables itself and `state.recalc.running` drives a
   spinner; on completion the server's `{ fixed, stillEmpty, failed, cleared }`
-  summary is rendered (titles scored from TMDB, not found / unrated on TMDB,
-  failed lookups, titles cleared of old scores). The help text names TMDB as
-  the score source and says the old IMDb / Rotten Tomatoes / Metacritic
-  (OMDb) scores are removed, and `loadDiscs()` is called so the stats page sees
+  summary is rendered (titles scored, not found / unrated on TMDB, failed
+  lookups; `cleared` is not shown). The help text is a single sentence naming
+  TMDB as the score source, with no reference to the OMDB era, and `loadDiscs()` is called so the stats page sees
   the freshly-scored titles immediately. Closing the modal mid-run does
   not cancel the server-side work — the result lands in
   `state.recalc.result` either way and reopening the modal surfaces it.
@@ -735,7 +734,9 @@ When you add a feature:
 
 ---
 
-*Last revised: 2026-11-28 (Recalculate stats now also strips every OMDB-era
+*Last revised: 2026-11-28 (Settings → Maintenance copy trimmed to one
+TMDB-only sentence and the result summary no longer mentions removed legacy
+scores. Previous: Recalculate stats now also strips every OMDB-era
 score, IMDb, Rotten Tomatoes and Metacritic (`ratings` entries, `imdb_rating`,
 `omdb_raw`), via `stripLegacyScores()`; the detail modal shows TMDB only; the boot passes that promoted
 IMDb scores were removed so they can't come back; the detail modal's ratings

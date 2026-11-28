@@ -1192,14 +1192,12 @@
       status = '<div class="err-msg">' + escapeHtml(s.error) + '</div>';
     } else if (s.result) {
       var r = s.result;
-      var cleared = Number(r.cleared) || 0;
       var parts = [];
-      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' scored from TMDB');
+      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' scored');
       if (r.stillEmpty) parts.push(r.stillEmpty + ' not found or not yet rated on TMDB');
-      if (r.failed) parts.push(r.failed + ' TMDB lookup' + (r.failed === 1 ? '' : 's') + ' failed');
-      if (cleared) parts.push('old IMDb / Rotten Tomatoes / Metacritic scores removed from ' + cleared + ' title' + (cleared === 1 ? '' : 's'));
+      if (r.failed) parts.push(r.failed + ' lookup' + (r.failed === 1 ? '' : 's') + ' failed');
       var msg = 'Done. ' + parts.join(', ') + '.';
-      if (!cleared && !r.fixable) msg = 'Nothing to recalculate — every title TMDB can identify already has a TMDB score.';
+      if (!r.fixable) msg = 'Nothing to recalculate — every title already has a TMDB score.';
       status = '<div class="recalc-result">' + escapeHtml(msg) + '</div>';
     }
     return '<div class="overlay top' + animCls + '" data-action="overlay" data-modal="settings">' +
@@ -1209,7 +1207,7 @@
         '<div class="step">' +
           '<div class="settings-section">' +
             '<div class="settings-section-title">Maintenance</div>' +
-            '<p class="settings-help">Ratings come from TMDB. Titles added before the switch still carry IMDb, Rotten Tomatoes and Metacritic scores from OMDb, so the stats average mixes scales. Recalculating looks up every title without a TMDB score on TMDB (by its TMDB or IMDb ID), saves the TMDB score, then removes those old scores. Titles TMDB can’t find or hasn’t rated are left without a score.</p>' +
+            '<p class="settings-help">Ratings come from TMDB. Recalculating fetches a TMDB score for any title that’s missing one, so the stats page average covers your whole collection.</p>' +
             '<div class="settings-action-row">' +
               '<button class="btn-amber" data-action="recalculate-stats"' + (s.running ? ' disabled' : '') + '>' +
                 (s.running ? 'Recalculating…' : 'Recalculate stats') +
