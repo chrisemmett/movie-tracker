@@ -18,7 +18,7 @@ STACKS is a single-user, self-hosted web app for cataloguing a personal
 Blu-ray / 4K UHD / Apple TV media collection (physical discs and digital
 purchases alike). It runs on a NAS via Docker
 Compose, persists to MySQL, stores cover art on a Docker volume, and enriches
-each entry from the OMDB API. There is no authentication — it assumes a
+each entry from the TMDB (The Movie Database) API. There is no authentication — it assumes a
 trusted LAN.
 
 Non-goals: multi-tenant accounts, social features, mobile-native clients,
@@ -37,18 +37,18 @@ real-time sync. The architecture is deliberately small and boring.
                               ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │                      Node.js / Express server                        │
-│   src/server.js  →  src/routes/discs.js  →  src/db.js / omdb.js      │
+│   src/server.js  →  src/routes/discs.js  →  src/db.js / tmdb.js      │
 └─────────────────────┬───────────────────────────────┬────────────────┘
                       │                               │
                       ▼                               ▼
             ┌──────────────────┐            ┌──────────────────┐
-            │   MySQL 8        │            │  OMDB API        │
+            │   MySQL 8        │            │  TMDB API        │
             │   `movies` table │            │  (server-side)   │
             └──────────────────┘            └──────────────────┘
 
             ┌──────────────────┐
             │  Upload volume   │ ← Multer-written cover art &
-            │  /data/uploads   │   downloaded OMDB posters
+            │  /data/uploads   │   downloaded TMDB posters
             └──────────────────┘
 ```
 
@@ -64,10 +64,11 @@ movie-tracker/
 ├── src/                      Backend (Node 18+, CommonJS, Express)
 │   ├── server.js             App bootstrap, middleware, SPA fallback
 │   ├── db.js                 MySQL pool + idempotent schema/migrations
-│   ├── omdb.js               OMDB API client (search + detail)
+│   ├── tmdb.js               TMDB API client (search, detail, IMDb-id find)
+│   ├── rescore.js            Give titles a TMDB score (shared by route + script)
 │   ├── upload.js             Multer config + image download/cleanup
 │   └── routes/
-│       └── discs.js          All REST routes (/api/discs/*, /api/omdb/*)
+│       └── discs.js          All REST routes (/api/discs/*, /api/tmdb/*)
 ├── public/                   Frontend (no build step)
 │   ├── index.html            Single HTML shell, mounts <div id="app">
 │   ├── app.js                Vanilla-JS SPA (~750 lines, IIFE)
@@ -75,7 +76,7 @@ movie-tracker/
 ├── scripts/
 │   ├── backup.sh             mysqldump + tar of uploads → backups/<ts>/
 │   ├── restore.sh            Restore a backup snapshot
-│   └── backfill-omdb.js      Re-fetch missing IMDb scores from OMDB (one-off)
+│   └── backfill-tmdb.js      Rescore titles missing a TMDB score (CLI)
 ├── docs/
 │   └── DESIGN.md             ← this document
 ├── Dockerfile                Node 20-alpine, omit=dev
@@ -122,45 +123,74 @@ configured. Backend is CommonJS; frontend is a hand-written IIFE.
   `ADDED_COLUMNS` so existing deployments pick it up on next boot. Document
   the column in §5 below. New indexes go in `ADDED_INDEXES` the same way.
 - `ensureColumns()` also carries a small set of **idempotent data-repair
-  passes** for the `imdb_rating` column, which was added late and is the
-  source of every "Avg IMDb rating" mismatch the app has shipped. In order:
+  passes** for the legacy `imdb_rating` column (OMDB era; now only the
+  fallback score for titles TMDB can't rate — see §5.1). In order:
   (a) backfill from `omdb_raw.imdbRating` for rows that have an archived
   payload but no column value; (b) **promote the IMDb score from the
   `ratings` JSON array** (`source: "IMDb"`, value like `"6.2/10"`) into the
   column for rows whose score only ever made it into the array, so the
-  client's array-fallback in `discImdbScore()` is no longer the *only* way
+  client's array-fallback in `discScore()` is no longer the *only* way
   the score is visible; (c) normalize leftover `''` / `'N/A'` to `NULL` so
   a naive `SELECT AVG(imdb_rating)` doesn't coerce those rows to zero and
   drag the SQL mean below the UI's average. The same rescue + null-out runs
   on every `/api/maintenance/recalculate-stats` invocation (see §4.5) so
   the data can be repaired without a restart.
 
-### 4.3 `src/omdb.js` — OMDB client
+### 4.3 `src/tmdb.js` — TMDB client
 
-- `search(query, { type, year, page })` → `{ results, total }` where
-  `results` is the lightweight list (OMDB returns at most 10 per page) and
-  `total` is the count OMDB reports for the whole query. `type` is
-  whitelisted to `movie` or `series`; the optional `year` maps to OMDB's `y`
-  parameter to narrow broad searches. When `total` exceeds `results.length`
-  the caller is looking at the top 10 of a larger set.
-- `detail(imdbID)` → full record (OMDB's `i` lookup). Normalises OMDB's
-  `"N/A"` sentinel into `null`, returns ratings as an array of
-  `{ source, value }`. The client also reuses the detail proxy as a direct
-  IMDb-ID lookup when the user types a `tt…` code into the search box.
-- When OMDB refuses a too-broad query ("Too many results."), the thrown error
-  carries `code: 'OMDB_TOO_MANY'` so the search route and client can offer the
-  IMDb-ID escape hatch instead of a dead end.
-- The OMDB API key lives only on the server (`OMDB_API_KEY` env var). The
-  browser never sees it; the frontend always goes through the proxy routes.
-- Missing/invalid key surfaces as a `503` from the proxy routes.
+- **Auth**: one env var, `TMDB_API_KEY`, holding either a v3 API key (sent as
+  the `api_key` query param) or a v4 API Read Access Token (detected by its
+  `eyJ` JWT prefix and sent as `Authorization: Bearer`). It lives only on the
+  server; the browser always goes through the proxy routes. A missing key
+  surfaces as `503`, a rejected one (`401` from TMDB) as `502`.
+- **Title keys**: TMDB movie and TV ids are separate namespaces, so a title is
+  identified by `"<kind>/<id>"` (`movie/603`, `tv/1399`). This is the
+  `tmdb_id` column, the `tmdbID` field on the wire, and the key search results
+  and the multi-add batch use. The client's `series` search type maps to
+  TMDB's `tv`.
+- `search(query, { type, year, page })` → `{ results, total }`. Hits
+  `/search/movie` (year → `year`) or `/search/tv` (year →
+  `first_air_date_year`), `include_adult=false`. TMDB returns 20 per page;
+  when `total` exceeds `results.length` the caller is looking at the top 20.
+  Each result is `{ tmdbID, title, year, type, poster }` (poster at `w185`).
+- `detail(tmdbID)` → one request with `append_to_response` (`credits`,
+  `release_dates` / `content_ratings`, `external_ids`), normalised to our
+  columns: `director` = crew with job `Director` (TV: `created_by`), `writer`
+  = Writing-department crew (≤6), `actors`/`cast` = top 4 billed, `runtime` =
+  `"<n> min"` (TV: first `episode_run_time`), `studio` = first production
+  company (TV: first network), `rated` = US certification (movies prefer the
+  theatrical release type 3), `poster_url` at `w500`, `imdb_id` from the
+  payload or `external_ids`. `tmdb_rating` is `vote_average` to one decimal
+  (`null` when `vote_count` is 0) and `ratings` is
+  `[{ source: 'TMDB', value: '8.2/10' }]`. The raw payload comes back as
+  `tmdb_raw` for archival.
+- `findByImdb(imdbID)` → `"<kind>/<id>"` or `null` via `/find/{id}?external_source=imdb_id`.
+  Backs the search box's IMDb-ID lookup and the rescore of OMDB-era titles.
+- TMDB has no "too many results" refusal (unlike OMDB), so there is no
+  special error code; broad searches just return their top 20.
+- TMDB's terms require attribution; the README carries the standard notice.
+
+### 4.3a `src/rescore.js` — bring titles onto the TMDB scale
+
+`summarize(pool)` counts `{ total, missing, fixable }` (missing = no
+`tmdb_rating`; fixable = missing and has a `tmdb_id` or `imdb_id`).
+`rescoreFromTmdb(pool, { limit, delayMs, onRow })` walks the fixable rows,
+resolves each to TMDB (stored `tmdb_id`, else `findByImdb(imdb_id)`), and
+writes `tmdb_id`, `tmdb_rating`, `tmdb_raw`, fills a blank `imdb_id`, and
+replaces any TMDB entry in `ratings` (legacy IMDb / Rotten Tomatoes /
+Metacritic entries are kept). A matched title with no TMDB votes just gets its
+`tmdb_id` stored so the next run skips the `/find`. Rate-limited by
+`BACKFILL_DELAY_MS` (default 150 ms). Returns `{ fixed, stillEmpty, failed,
+remaining }`. Used by the maintenance route (§4.5) and
+`scripts/backfill-tmdb.js` (§7.3).
 
 ### 4.4 `src/upload.js` — image handling
 
 - Multer disk storage. Filenames are `<timestamp>-<random>.<ext>`.
 - MIME whitelist: `image/jpeg`, `image/png`, `image/webp`, `image/gif`.
 - Hard size limit: 10 MB.
-- `downloadImage(url)` fetches an external poster (e.g. from OMDB), validates
-  the MIME, and writes a local copy so cover art keeps working even if OMDB
+- `downloadImage(url)` fetches an external poster (e.g. from TMDB), validates
+  the MIME, and writes a local copy so cover art keeps working even if TMDB
   is unreachable later. Best-effort: failures are swallowed.
 - `removeImage(filename)` is fire-and-forget cleanup used on delete / replace.
 
@@ -174,15 +204,16 @@ configured. Backend is CommonJS; frontend is a hand-written IIFE.
 | PUT    | `/api/discs/:id`              | update; multipart, optional `image` field        |
 | PATCH  | `/api/discs/:id/ripped`       | toggle `ripped` boolean                          |
 | DELETE | `/api/discs/:id`              | delete the row and its uploaded image            |
-| GET    | `/api/omdb/search?q=&type=&y=` | proxied OMDB search (`type` ∈ `movie`, `series`; optional 4-digit `y` year); returns `{ results, totalResults }`. Errors forward OMDB's `code` (e.g. `OMDB_TOO_MANY`) |
-| GET    | `/api/omdb/detail/:imdbID`    | proxied OMDB detail                              |
-| POST   | `/api/maintenance/recalculate-stats` | in-app counterpart to `scripts/backfill-omdb.js`. Runs two passes: (1) **rescue** — promote the IMDb score from the `ratings` JSON array into the dedicated `imdb_rating` column for rows that only had it in the array (and null out leftover `''` / `'N/A'`), so a naive `SELECT AVG(imdb_rating)` matches the stats page; (2) **refetch** — for rows still missing a score, re-fetch from OMDB and write back `imdb_rating`, `ratings`, `omdb_raw`. Returns `{ total, missing, fixable, rescued, fixed, stillEmpty, failed }`. Surfaced by the Settings modal's "Recalculate stats" button. |
+| GET    | `/api/tmdb/search?q=&type=&y=` | proxied TMDB search (`type` ∈ `movie`, `series`; optional 4-digit `y` year); returns `{ results, totalResults }` |
+| GET    | `/api/tmdb/detail/:kind/:id`  | proxied TMDB detail (`kind` ∈ `movie`, `tv`)      |
+| GET    | `/api/tmdb/imdb/:imdbID`      | TMDB detail by IMDb id (`tt…`), via `/find`; `404` if TMDB doesn't know it |
+| POST   | `/api/maintenance/recalculate-stats` | in-app counterpart to `scripts/backfill-tmdb.js`. Runs two passes: (1) **rescue** — offline tidy-up of the legacy IMDb scores: promote the IMDb value from the `ratings` JSON array into `imdb_rating` and null out leftover `''` / `'N/A'`; (2) **rescore** — `rescoreFromTmdb()` (§4.3a) for every title missing a TMDB score. Returns `{ total, missing, fixable, rescued, fixed, stillEmpty, failed }`. Surfaced by the Settings modal's "Recalculate stats" button. |
 
 The list route ships the **entire collection** on every page load, so it
 projects an explicit column list (`LIST_COLUMNS`) instead of `SELECT *`. The
 projection is exactly the set of columns `toDisc()` reads; it deliberately
-omits `omdb_raw` (a full archived OMDB response, kilobytes per row, never sent
-to the client) and other detail-only columns (`writer`, `released`, `language`,
+omits `tmdb_raw` / `omdb_raw` (full archived API responses, kilobytes per row,
+never sent to the client) and other detail-only columns (`writer`, `released`, `language`,
 `country`, `updated_at`). At ~2000 rows this trims megabytes off
 the DB→Node transfer. **If you teach `toDisc()` to read a new column, add it to
 `LIST_COLUMNS` too**, or the list will silently return it as `undefined` while
@@ -229,26 +260,29 @@ The whole app is one table. Each row is one physical disc.
 | `code`        | VARCHAR(32)         | e.g. `BD 044`; auto-minted if not supplied              |
 | `title`       | VARCHAR(255) NOT NULL | display title                                        |
 | `sort_title`  | VARCHAR(255)        | optional custom sort key                                |
-| `year`        | VARCHAR(16)         | release year (string for OMDB compatibility)           |
+| `year`        | VARCHAR(16)         | release year (string; legacy of OMDB's `"2008–2013"`)   |
 | `format`      | VARCHAR(32) NOT NULL | primary format; default `bluray`                      |
 | `formats`     | JSON                | array of formats for multi-edition ownership            |
 | `studio`      | VARCHAR(255)        | production studio                                       |
 | `distributor` | VARCHAR(255)        | disc label                                              |
 | `ripped`      | TINYINT(1) NOT NULL | "Ripped to Plex" flag; default 0                       |
 | `image_file`  | VARCHAR(255)        | uploaded cover filename on the volume                  |
-| `poster_url`  | TEXT                | OMDB poster URL fallback                                |
-| `imdb_id`     | VARCHAR(20)         | IMDb id from OMDB                                       |
+| `poster_url`  | TEXT                | TMDB poster URL fallback (OMDB-era rows: OMDB's)        |
+| `tmdb_id`     | VARCHAR(32)         | TMDB key, `movie/<id>` or `tv/<id>` (§4.3)              |
+| `imdb_id`     | VARCHAR(20)         | IMDb id (from TMDB `external_ids`, or OMDB for old rows) |
 | `director`    | VARCHAR(255)        |                                                         |
-| `actors`      | TEXT                | cast string from OMDB                                   |
+| `actors`      | TEXT                | cast string (top 4 billed)                              |
 | `plot`        | TEXT                |                                                         |
 | `genre`       | VARCHAR(255)        | comma-separated                                         |
 | `runtime`     | VARCHAR(32)         | e.g. "120 min"                                          |
-| `rated`       | VARCHAR(32)         | MPAA rating                                             |
+| `rated`       | VARCHAR(32)         | US certification (MPAA / TV parental guideline)         |
 | `language`    | VARCHAR(255)        |                                                         |
 | `country`     | VARCHAR(255)        |                                                         |
-| `imdb_rating` | VARCHAR(16)         | e.g. "8.2"                                              |
-| `ratings`     | JSON                | array of `{ source, value }` from OMDB                  |
-| `omdb_raw`    | JSON                | archived raw OMDB response                              |
+| `imdb_rating` | VARCHAR(16)         | legacy IMDb score, e.g. "8.2"; OMDB-era rows only, no longer written for new titles |
+| `tmdb_rating` | VARCHAR(16)         | TMDB user score, e.g. "8.2"; the score the stats use    |
+| `ratings`     | JSON                | array of `{ source, value }` — `TMDB` for new titles; OMDB-era rows also keep IMDb / RT / Metacritic |
+| `tmdb_raw`    | JSON                | archived raw TMDB response                              |
+| `omdb_raw`    | JSON                | archived raw OMDB response (OMDB-era rows; not written) |
 | `created_at`  | TIMESTAMP           | defaults to now                                         |
 | `updated_at`  | TIMESTAMP           | auto-updates                                            |
 
@@ -274,12 +308,15 @@ the list route's `ORDER BY created_at DESC, id DESC`.
   director, cast, plot,
   genre, runtime, rated,
   ratings,                  // array of { source, value }
-  imdbRating,               // dedicated IMDb score string, e.g. "8.2"
-  imdbID
+  imdbRating,               // legacy IMDb score string, e.g. "8.2"
+  imdbID,
+  tmdbRating,               // TMDB user score string, e.g. "8.2"
+  tmdbID                    // "movie/603" | "tv/1399"
 }
 ```
 
-Fields are renamed (`actors` → `cast`, `imdb_id` → `imdbID`, `created_at` →
+Fields are renamed (`actors` → `cast`, `imdb_id` → `imdbID`, `tmdb_id` →
+`tmdbID`, `created_at` →
 `addedAt`) — keep `toDisc()` as the single source of truth for the wire shape.
 
 ---
@@ -316,28 +353,31 @@ The whole frontend is one IIFE with no framework. Key pieces:
   the markup and a case in the dispatcher.
 - **API layer**: `api(path, opts)` wraps `fetch` with JSON parsing and
   throws on `!response.ok`.
-- **Add flow**: a modal with three steps — OMDB search (with movie/series
+- **Add flow**: a modal with three steps — TMDB search (with movie/series
   toggle and an optional year field beside the query), then either a single
   details form pre-filled from the chosen result, or the **multi-add** step
   (see below). Posters are sent as URLs; the backend downloads + stores them.
   The search request passes `y=<year>` only when the field holds a 4-digit
-  value. The server caps each search at OMDB's top 10 results but also returns
+  value. TMDB returns the top 20 results per page and the server also returns
   `totalResults`; when that exceeds the number shown, a `.results-note` line
   above the list ("Showing the top N of M matches — add a year to narrow it
   down") nudges the user to use the year field. The search box doubles as an
   IMDb-ID lookup: a query matching `^tt\d+$` skips the title search and goes
-  straight to the detail proxy (`lookupByImdb()` → `applyDetailToForm()` →
-  details step). When OMDB returns the `OMDB_TOO_MANY` error, `state.tooMany`
-  is set and an `.imdb-hint` block renders below the error message pointing the
-  user at that IMDb-ID escape hatch. Search state lives in `searchQuery`,
-  `searchYear`, `searchType`, `results`, `totalResults`, and `tooMany`, all
+  straight to `/api/tmdb/imdb/:imdbID` (`lookupByImdb()` →
+  `applyDetailToForm()` → details step). When a title search returns no
+  matches, an `.imdb-hint` block renders below "No matches found." pointing the
+  user at that IMDb-ID escape hatch. Result rows and the detail fetch are keyed
+  by `tmdbID`; `tmdbDetailUrl()` splits `movie/603` into the
+  `/api/tmdb/detail/:kind/:id` path. The search inputs are `#tmdbSearch` /
+  `#tmdbYear`. Search state lives in `searchQuery`,
+  `searchYear`, `searchType`, `results`, and `totalResults`, all
   reset on open and on a movie/series toggle. The single details form
   pre-fills its format picks from the last-saved selection
   (`rememberedFormats()`; see Session settings).
 - **Multi-add (batch) flow**: each search-result row pairs the pick button
   (`.result-btn`, → single details step as before) with a trailing `+`
   (`.result-add`, `data-action="toggle-result"`) that toggles the title into a
-  batch held in `state.selected` (a map keyed by `imdbID`, surviving re-searches
+  batch held in `state.selected` (a map keyed by `tmdbID`, surviving re-searches
   so a batch can span queries). While the batch is non-empty the footer's
   "Skip — enter details manually" link (`skipRowHTML()`) becomes an "Add all
   (N)" link (`data-action="add-all"`) that advances to `state.step === 'multi'`
@@ -346,7 +386,7 @@ The whole frontend is one IIFE with no framework. Key pieces:
   (`state.multiForm = { formats, ripped }`, pre-filled from `rememberedFormats()`,
   edited via `multi-format` / `multi-ripped`). Saving (`saveMulti()`,
   `data-action="save-multi"`) walks the batch sequentially: each title is
-  enriched from its OMDB detail (best-effort, falls back to the search row),
+  enriched from its TMDB detail (best-effort, falls back to the search row),
   built into a multipart body by `buildDiscFormData()`, and POSTed; `409`
   duplicates and other failures are tallied (not aborted) and reported in a
   closing summary. `state.multiSaving` / `state.multiDone` drive the progress
@@ -425,9 +465,12 @@ The whole frontend is one IIFE with no framework. Key pieces:
   each row (`statsIntroHTML`, `statsHeroHTML`, `statsRowAHTML`,
   `statsRowBHTML`, `statsTreemapHTML`, `statsHighlightsHTML`,
   `statsRowEHTML`). All data is aggregated in-browser; no server endpoint
-  feeds it. The average IMDb rating scores each disc via `discImdbScore()`,
-  which prefers the dedicated `imdbRating` field and falls back to the IMDb
-  entry in the `ratings` array.
+  feeds it. Every rating figure (average tile, histogram, "Top rated") scores
+  each disc via `discScore()`: the TMDB score (`tmdbRating`) if present, else
+  the legacy IMDb score (`imdbRating`, then the IMDb entry in `ratings`) for
+  OMDB-era titles not yet rescored. Labels read "TMDB" (`/ 10 TMDB`, `TMDB
+  RATING SPREAD`, `x.y TMDB`); until Recalculate stats has run, the average
+  can mix both scales.
   - **Intro band**: mono eyebrow, an H1 hero title, a one-sentence blurb
     derived from the live count + year span, and a `SYNCED · MON D YYYY`
     chip (today's date, rendered at view time).
@@ -443,8 +486,8 @@ The whole frontend is one IIFE with no framework. Key pieces:
     share (`r=70`, `stroke-width=25`, ~10px segment gaps, rotated `-90°`),
     center label = `formatSum` over `DISCS & FILES`, and a legend with
     color chip · name · pct · count.
-  - **Row B — IMDb rating spread + Plex + Rating mix**: a 5-bucket
-    vertical-bar histogram (`<6, 6, 7, 8, 9+`) of `discImdbScore()` values
+  - **Row B — TMDB rating spread + Plex + Rating mix**: a 5-bucket
+    vertical-bar histogram (`<6, 6, 7, 8, 9+`) of `discScore()` values
     with an `AVG x.y` pill positioned via `ratingPositionPct()` (each
     bucket = 20% of the track, the score lands proportionally inside its
     bucket — so 7.1 maps to 42%). Right column is a vertical stack of a
@@ -481,13 +524,10 @@ The whole frontend is one IIFE with no framework. Key pieces:
     additionally grow from zero — they render at `height:0` / `width:0`
     with the target on `data-h` / `data-w`, and `animateStats()` (called
     from `renderContent()` after mounting) flips them to the real value
-    on a double-rAF so the CSS transitions animate them up. The two OMDB sources don't have equal coverage —
-  `imdbRating` is populated for far more titles than the `Ratings` array,
-  which is frequently empty for less-mainstream releases — so a title is
-  counted as long as *either* carries a score. Titles saved before the app
-  persisted `imdb_rating` may have neither (the score was dropped on the floor
-  at save time, `omdb_raw` included); they stay uncounted until re-fetched from
-  OMDB via `scripts/backfill-omdb.js` (see §7.3). The
+    on a double-rAF so the CSS transitions animate them up. A title is
+  counted in the rating figures as long as `discScore()` finds any score;
+  OMDB-era titles with neither a TMDB nor an IMDb score stay uncounted until
+  Recalculate stats / `scripts/backfill-tmdb.js` rescores them (see §7.3). The
   Plex-status figures (the "Ripped to Plex" headline stat and the "Plex
   status" panel) only count *rippable* titles: Apple TV is digital-only and
   can't be ripped, so titles held solely in the Apple TV format are excluded
@@ -507,7 +547,7 @@ The whole frontend is one IIFE with no framework. Key pieces:
   carry a `data-letter` attribute so the jump can use a simple
   `querySelector`. The index is hidden for year / recently-added sorts
   because first letters no longer correlate with row order.
-- **Add modal autofocus**: opening the Add Disc modal focuses the OMDb
+- **Add modal autofocus**: opening the Add Disc modal focuses the TMDB
   search field immediately so the user can start typing without clicking.
 - **Mobile menu**: on narrow viewports the toolbar's filter / sort / view
   controls (`.toolbar-right`) collapse behind a `☰ Menu` button rendered
@@ -524,7 +564,7 @@ The whole frontend is one IIFE with no framework. Key pieces:
   (`settingsModalHTML()`, tracked by `state.settingsOpen`). Currently it
   hosts a single Maintenance section with a **Recalculate stats** button
   (`recalculateStats()`) that POSTs to `/api/maintenance/recalculate-stats`
-  — the in-app counterpart to `scripts/backfill-omdb.js` for hosts where
+  — the in-app counterpart to `scripts/backfill-tmdb.js` for hosts where
   shell access into the container isn't easy. While the request is in
   flight the button disables itself and `state.recalc.running` drives a
   spinner; on completion the server's `{ fixed, stillEmpty, failed }`
@@ -578,7 +618,7 @@ detail/add modals.
 
 ```bash
 npm install
-cp .env.example .env       # set OMDB_API_KEY, DB_*, UPLOAD_DIR
+cp .env.example .env       # set TMDB_API_KEY, DB_*, UPLOAD_DIR
 npm run dev                # node --watch src/server.js
 ```
 
@@ -605,13 +645,12 @@ restarts but are erased by `docker compose down -v` or `docker volume rm`.
 - `scripts/backup.sh` writes `backups/<UTC-timestamp>/db.sql` (via
   `mysqldump` inside the `db` container) and `uploads.tar.gz`.
 - `scripts/restore.sh <dir>` restores both, prompting before overwriting.
-- `scripts/backfill-omdb.js` (also `npm run backfill-omdb`) is a one-off repair
-  for titles saved before the app persisted `imdb_rating`: it finds rows with
-  an `imdb_id` but no IMDb score the stats can read (neither `imdb_rating` nor
-  an IMDb entry in `ratings`), re-fetches each from OMDB, and writes back
-  `imdb_rating`, `ratings`, and `omdb_raw`. Run it inside the `app` container so
-  it inherits the DB env and `OMDB_API_KEY`. Idempotent and rate-limited
-  (`BACKFILL_DELAY_MS`, default 150 ms); supports `--dry-run` and `--limit N`.
+- `scripts/backfill-tmdb.js` (also `npm run backfill-tmdb`) is the CLI form of
+  Settings → Recalculate stats: it runs `rescoreFromTmdb()` (§4.3a) so titles
+  saved while the app used OMDB get a TMDB score via their `imdb_id`. Run it
+  inside the `app` container so it inherits the DB env and `TMDB_API_KEY`.
+  Idempotent and rate-limited (`BACKFILL_DELAY_MS`, default 150 ms); supports
+  `--dry-run` and `--limit N`. (It replaces `scripts/backfill-omdb.js`.)
 
 ### 7.4 CI / publishing
 
@@ -633,7 +672,8 @@ Buildx with `type=gha` cache. No tests run in CI (there are none).
 | `DB_USER`       | `movietracker`   | No       | MySQL user                         |
 | `DB_PASSWORD`   | `movietracker`   | No       | MySQL password                     |
 | `UPLOAD_DIR`    | `/data/uploads`  | No       | Where covers are written           |
-| `OMDB_API_KEY`  | _(none)_         | **Yes**  | OMDB key; routes return 503 if absent |
+| `TMDB_API_KEY`  | _(none)_         | **Yes**  | TMDB v3 key or v4 read token; routes return 503 if absent |
+| `BACKFILL_DELAY_MS` | `150`        | No       | Pause between TMDB calls when rescoring |
 
 `.env` is consumed by both `docker-compose.yml` (for `db` defaults and
 `APP_PORT`) and the Node app (for everything else).
@@ -651,7 +691,7 @@ Buildx with `type=gha` cache. No tests run in CI (there are none).
   UHD title shows `bluray` as primary and accents with the blue colour).
 - **Posters.** `/uploads/<image_file>` if uploaded; otherwise `poster_url`;
   otherwise the client renders a generated cover. The backend prefers a
-  local copy of OMDB posters and downloads them on add.
+  local copy of TMDB posters and downloads them on add.
 - **Error shape.** Server errors are JSON `{ error: "message" }` with
   appropriate status. Errors that the client needs to branch on also carry
   a machine-readable `code` (e.g. `DUPLICATE_TITLE`) plus any extra fields
@@ -686,7 +726,19 @@ When you add a feature:
 
 ---
 
-*Last revised: 2026-06-25 (Stats view redesigned as a multi-section dashboard.
+*Last revised: 2026-11-28 (Metadata source moved from OMDB to TMDB.
+New `src/tmdb.js` (search, detail with appended credits/certifications/external
+ids, IMDb-id `/find`) replaces `src/omdb.js`; `TMDB_API_KEY` (v3 key or v4
+read token) replaces `OMDB_API_KEY`. Routes moved from `/api/omdb/*` to
+`/api/tmdb/search`, `/api/tmdb/detail/:kind/:id`, and `/api/tmdb/imdb/:imdbID`.
+New columns `tmdb_id` (`movie/<id>` | `tv/<id>`), `tmdb_rating`, `tmdb_raw`;
+`imdb_rating`, `omdb_raw` and the IMDb/RT/Metacritic `ratings` entries are kept
+for OMDB-era rows but no longer written. The stats score via `discScore()`
+(TMDB first, legacy IMDb fallback) and are labelled TMDB. Recalculate stats and
+the new `scripts/backfill-tmdb.js` (replacing `backfill-omdb.js`) share
+`src/rescore.js` to give old titles a TMDB score by IMDb id. The OMDB-only
+`OMDB_TOO_MANY` path and `state.tooMany` are gone; the IMDb-ID hint now shows
+under an empty search. Previous: Stats view redesigned as a multi-section dashboard.
 The old `stats-grid` of horizontal bar panels is replaced by a section-by-section
 layout: a four-tile fun-fact hero strip with per-tile micro-visuals; a smooth
 area + line of titles by decade with a peak-decade marker (`smoothPath()`

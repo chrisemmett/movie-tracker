@@ -6,7 +6,7 @@ Docker on a NAS with a MySQL database. Browse your collection as a **poster
 wall**, a **shelf of spines**, or a **stats dashboard**; track
 studio/distributor, flag which titles are **ripped to Plex**, upload your own
 cover art, and enrich each entry with data pulled from
-[OMDB](https://www.omdbapi.com/) and stored locally.
+[TMDB](https://www.themoviedb.org/) and stored locally.
 
 ## Features
 
@@ -19,18 +19,22 @@ cover art, and enrich each entry with data pulled from
   (`BD 044` / `UHD 012` / `ATV 007`):
   - a poster **wall** grid (with an **A–Z jump index** when sorted by title)
   - a **shelf** of vertical spines, colour-coded by format
-  - a **stats** dashboard — totals, combined runtime, average IMDb rating, and
+  - a **stats** dashboard — totals, combined runtime, average TMDB rating, and
     top genres / directors / studios / decades, all computed in-browser
 - **Upload cover art** — stored on a Docker volume on your NAS. When you add a
-  title via OMDB, its poster is **copied to your NAS** too, so cover art keeps
-  working even if OMDB is down. Falls back to a generated house-style cover when
+  title via TMDB, its poster is **copied to your NAS** too, so cover art keeps
+  working even if TMDB is down. Falls back to a generated house-style cover when
   no image exists
-- **OMDB search-and-pick on add**: search by title for either a movie or a TV
+- **TMDB search-and-pick on add**: search by title for either a movie or a TV
   series (with an optional year to narrow broad searches, or paste an IMDb ID
-  like `tt1175491` to look a title up directly when it's too common to list),
-  choose the match, and details (studio, director, cast, plot, genre, runtime,
-  rating, language, country, and review scores) are fetched and saved locally
-  so they don't depend on OMDB later
+  like `tt1175491` to look a title up directly), choose the match, and details
+  (studio, director, cast, plot, genre, runtime, US certification, language,
+  country, and the TMDB user score) are fetched and saved locally so they
+  don't depend on TMDB later
+- **Moving from OMDB**: titles added before the switch keep their IMDb / Rotten
+  Tomatoes / Metacritic scores. *Settings → Recalculate stats* (or
+  `npm run backfill-tmdb`) gives each of them a TMDB score via its IMDb ID, so
+  the stats average sits on one scale
 - **Search**, **format filtering**, **Plex-status filtering** (all / ripped /
   not ripped), and **sorting** (recently added / title A–Z / title A–Z by
   custom sort title / year newest) — the chosen sort is remembered in the
@@ -49,17 +53,18 @@ cover art, and enrich each entry with data pulled from
 - `multer` for image uploads to a mounted volume
 - Packaged with Docker Compose (app + db)
 
-The OMDB API key stays **server-side** (in `.env`); the browser never sees it —
+The TMDB API key stays **server-side** (in `.env`); the browser never sees it —
 lookups are proxied through the app.
 
 ## Quick start (Docker, recommended for the NAS)
 
-1. Get a free OMDB API key: https://www.omdbapi.com/apikey.aspx
+1. Get a free TMDB API key: https://www.themoviedb.org/settings/api (the v3
+   "API Key" or the v4 "API Read Access Token" both work)
 2. Copy the env file and fill it in:
 
    ```bash
    cp .env.example .env
-   # edit .env — set OMDB_API_KEY and change the passwords
+   # edit .env — set TMDB_API_KEY and change the passwords
    ```
 
 3. Bring up the stack:
@@ -121,10 +126,10 @@ You need Node 18+ and a reachable MySQL instance.
 
 ```bash
 npm install
-cp .env.example .env   # set DB_* to point at your MySQL, set OMDB_API_KEY
+cp .env.example .env   # set DB_* to point at your MySQL, set TMDB_API_KEY
 
 export DB_HOST=127.0.0.1 DB_USER=movietracker DB_PASSWORD=... DB_NAME=movietracker
-export OMDB_API_KEY=yourkey
+export TMDB_API_KEY=yourkey
 export UPLOAD_DIR=./data/uploads
 
 npm start
@@ -145,10 +150,12 @@ A single `movies` table. Each row is a disc:
 | `ripped` | "Ripped to Plex" flag |
 | `code` | auto-generated catalog code, e.g. `BD 044` / `UHD 012` / `ATV 007` |
 | `image_file` | uploaded cover stored on the NAS volume |
-| `poster_url` | OMDB poster reference |
-| `director`, `actors` (cast), `plot`, `genre`, `runtime`, `rated`, `language`, `country`, `imdb_rating` | from OMDB |
+| `poster_url` | TMDB poster reference |
+| `director`, `actors` (cast), `plot`, `genre`, `runtime`, `rated`, `language`, `country`, `tmdb_rating` | from TMDB |
+| `imdb_rating` | legacy IMDb score from the OMDB era (fallback when a title has no TMDB score) |
 | `ratings` | JSON array of `{source, value}` review scores |
-| `imdb_id`, `omdb_raw` | IMDb id + archived raw OMDB payload |
+| `tmdb_id`, `tmdb_raw` | TMDB key (`movie/603`, `tv/1399`) + archived raw TMDB payload |
+| `imdb_id`, `omdb_raw` | IMDb id + archived raw OMDB payload (OMDB-era rows only) |
 
 ## HTTP API
 
@@ -160,8 +167,10 @@ A single `movies` table. Each row is a disc:
 | PUT | `/api/discs/:id` | update (multipart; optional `image`). Same `409` duplicate guard, excluding the row being edited |
 | PATCH | `/api/discs/:id/ripped` | set the ripped flag (`{ripped:bool}`) |
 | DELETE | `/api/discs/:id` | delete (also removes its uploaded image) |
-| GET | `/api/omdb/search?q=&type=&y=` | proxied OMDB title search (`type` is `movie` or `series`, default `movie`; optional 4-digit `y` year narrows results). Returns `{ results, totalResults }`; OMDB caps results at the top 10 per page |
-| GET | `/api/omdb/detail/:imdbID` | proxied OMDB detail lookup |
+| GET | `/api/tmdb/search?q=&type=&y=` | proxied TMDB title search (`type` is `movie` or `series`, default `movie`; optional 4-digit `y` year narrows results). Returns `{ results, totalResults }`; TMDB returns the top 20 per page |
+| GET | `/api/tmdb/detail/:kind/:id` | proxied TMDB detail lookup (`kind` is `movie` or `tv`) |
+| GET | `/api/tmdb/imdb/:imdbID` | TMDB detail lookup by IMDb id |
+| POST | `/api/maintenance/recalculate-stats` | rescore titles missing a TMDB score |
 
 ## Configuration
 
@@ -175,7 +184,7 @@ A single `movies` table. Each row is a disc:
 | `DB_USER`         | `movietracker` | Database user                             |
 | `DB_PASSWORD`     | `movietracker` | Database password                         |
 | `UPLOAD_DIR`      | `/data/uploads`| Where cover images are written            |
-| `OMDB_API_KEY`    | _(required)_   | OMDB API key for lookups                  |
+| `TMDB_API_KEY`    | _(required)_   | TMDB v3 key or v4 read token for lookups  |
 
 ## Design
 
@@ -185,9 +194,11 @@ extension checklist. **All new changes must be reflected in that document.**
 
 ## Notes
 
-- The OMDB poster URL is saved as a reference; an uploaded cover takes precedence.
+- The TMDB poster URL is saved as a reference; an uploaded cover takes precedence.
 - Image uploads are limited to 10 MB and to JPEG/PNG/WebP/GIF.
 - This app has no authentication — keep it on your trusted LAN or put it behind
   a reverse proxy / VPN if you expose it.
 - Design: STACKS, a high-fidelity dark UI (Barlow Condensed / Barlow / Space Mono,
   with format-coded accents — Blu-ray blue, 4K UHD amber, Apple TV violet).
+
+This product uses the TMDB API but is not endorsed or certified by TMDB.

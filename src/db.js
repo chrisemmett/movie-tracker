@@ -33,7 +33,8 @@ CREATE TABLE IF NOT EXISTS movies (
   ripped        TINYINT(1)   NOT NULL DEFAULT 0,
   image_file    VARCHAR(255) NULL,
 
-  -- Enrichment pulled from OMDB and stored locally
+  -- Enrichment pulled from TMDB (older rows: OMDB) and stored locally
+  tmdb_id       VARCHAR(32)  NULL,
   imdb_id       VARCHAR(20)  NULL,
   year          VARCHAR(16)  NULL,
   rated         VARCHAR(32)  NULL,
@@ -48,7 +49,10 @@ CREATE TABLE IF NOT EXISTS movies (
   country       VARCHAR(255) NULL,
   poster_url    TEXT         NULL,
   imdb_rating   VARCHAR(16)  NULL,
+  tmdb_rating   VARCHAR(16)  NULL,
   ratings       JSON         NULL,
+  tmdb_raw      JSON         NULL,
+  -- Archived OMDB payloads from before the move to TMDB; no longer written.
   omdb_raw      JSON         NULL,
 
   created_at    TIMESTAMP    DEFAULT CURRENT_TIMESTAMP,
@@ -68,6 +72,9 @@ const ADDED_COLUMNS = [
   { name: 'ratings', ddl: "ADD COLUMN ratings JSON NULL AFTER imdb_rating" },
   { name: 'sort_title', ddl: "ADD COLUMN sort_title VARCHAR(255) NULL AFTER title" },
   { name: 'formats', ddl: "ADD COLUMN formats JSON NULL AFTER format" },
+  { name: 'tmdb_id', ddl: "ADD COLUMN tmdb_id VARCHAR(32) NULL AFTER image_file" },
+  { name: 'tmdb_rating', ddl: "ADD COLUMN tmdb_rating VARCHAR(16) NULL AFTER imdb_rating" },
+  { name: 'tmdb_raw', ddl: "ADD COLUMN tmdb_raw JSON NULL AFTER ratings" },
 ];
 
 // Indexes added after the original release. Like ADDED_COLUMNS, this lets an
@@ -123,12 +130,10 @@ async function ensureColumns(conn) {
     );
   }
 
-  // Cheap safety net: if a row has an archived OMDB payload but a missing
-  // `imdb_rating` column (e.g. from an external import or an older restore),
-  // recover the score from `omdb_raw` without an OMDB call. Note this does NOT
-  // help rows the app itself created before the fix — it never persisted
-  // `omdb_raw` either, so there's nothing to read. Those are recovered by
-  // re-fetching from OMDB via `scripts/backfill-omdb.js`. Idempotent.
+  // Legacy IMDb scores (from the OMDB era) are kept as a fallback for titles
+  // TMDB can't score. Cheap safety net: if a row has an archived OMDB payload
+  // but a missing `imdb_rating` column (e.g. from an external import or an
+  // older restore), recover the score from `omdb_raw`. Idempotent.
   await conn.query(
     `UPDATE movies
         SET imdb_rating = JSON_UNQUOTE(JSON_EXTRACT(omdb_raw, '$.imdbRating'))

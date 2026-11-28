@@ -1,6 +1,6 @@
 /* STACKS — Media Library (client).
  * Vanilla JS SPA backed by the Express + MySQL JSON API. Mirrors the design
- * prototype's behavior; persistence and OMDb lookups go through the server. */
+ * prototype's behavior; persistence and TMDB lookups go through the server. */
 (function () {
   'use strict';
 
@@ -23,7 +23,6 @@
     searching: false,
     searched: false,
     searchError: '',
-    tooMany: false,
     results: [],
     totalResults: 0,
     form: blankForm(),
@@ -44,7 +43,7 @@
   // ---------- helpers ----------
   function blankForm() {
     return { title: '', sortTitle: '', year: '', formats: ['bluray'], studio: '', distributor: '', ripped: false,
-      poster: '', director: '', cast: '', plot: '', genre: '', runtime: '', rated: '', ratings: [], imdbRating: '', imdbID: '' };
+      poster: '', director: '', cast: '', plot: '', genre: '', runtime: '', rated: '', ratings: [], imdbRating: '', imdbID: '', tmdbRating: '', tmdbID: '' };
   }
   var FMT_META = {
     bluray:  { label: 'BLU-RAY', color: '#4d8df0', short: 'BD' },
@@ -373,12 +372,14 @@
     }
     return 0;
   }
-  // The IMDb score for a disc. OMDB exposes the score in two places and they
-  // don't always agree on coverage: the dedicated `imdbRating` field is present
-  // for far more titles than the `Ratings` array (which is often empty for
-  // less-mainstream releases). Prefer the dedicated field, fall back to the
-  // array — otherwise those titles silently drop out of the average.
-  function discImdbScore(d) {
+  // The 0–10 score the stats use for a disc: the TMDB user score, falling back
+  // to the legacy IMDb score for titles saved in the OMDB era that TMDB hasn't
+  // rescored yet (Settings → Recalculate stats rescores them). The IMDb value
+  // itself lives in two places — the dedicated `imdbRating` field and the
+  // `ratings` array — so check both, or those titles drop out of the average.
+  function discScore(d) {
+    var t = parseFloat(d.tmdbRating);
+    if (t > 0) return t;
     var n = parseFloat(d.imdbRating);
     if (n > 0) return n;
     return parseImdbRating(d.ratings);
@@ -501,7 +502,7 @@
     return result;
   }
 
-  // Map an IMDb score to a 0–100% position on the 5-bucket histogram x-axis
+  // Map a 0–10 score to a 0–100% position on the 5-bucket histogram x-axis
   // (`<6, 6, 7, 8, 9+`). Each bucket occupies 20% of the track; the score
   // lands proportionally inside its bucket.
   function ratingPositionPct(score) {
@@ -537,14 +538,14 @@
     var totalRuntime = discs.reduce(function (s, d) { return s + parseRuntimeMinutes(d.runtime); }, 0);
     var runtimeDays = (totalRuntime / 60 / 24).toFixed(1);
 
-    var imdbScores = discs.map(function (d) { return discImdbScore(d); }).filter(function (n) { return n > 0; });
+    var imdbScores = discs.map(function (d) { return discScore(d); }).filter(function (n) { return n > 0; });
     var avgImdbN = imdbScores.length
       ? imdbScores.reduce(function (s, n) { return s + n; }, 0) / imdbScores.length
       : 0;
     var avgImdb = imdbScores.length ? avgImdbN.toFixed(1) : '—';
 
     // Highlights
-    var topRated = pickExtreme(discs, discImdbScore);
+    var topRated = pickExtreme(discs, discScore);
     var longest = pickExtreme(discs, function (d) { return parseRuntimeMinutes(d.runtime); });
     var newest = pickExtreme(discs, discYear);
     var oldest = pickExtreme(discs, function (d) { var y = discYear(d); return y > 0 ? (10000 - y) : 0; });
@@ -672,7 +673,7 @@
     return '<div class="sv2-hero">' +
       tile('IN THE LIBRARY', fmtThousands(total), 'title' + (total === 1 ? '' : 's'), titleSub, splitBar) +
       tile('TOTAL RUNTIME', runtimeDays, 'day' + (runtimeDays === '1.0' ? '' : 's'), runtimeSub, eq) +
-      tile('AVERAGE RATING', avgDisplay, '/ 10 IMDb', 'across ' + avgSub, meter) +
+      tile('AVERAGE RATING', avgDisplay, '/ 10 TMDB', 'across ' + avgSub, meter) +
       tile('YEARS OF CINEMA', (yearSpan || '—'), 'years', spanSub, timeline) +
     '</div>';
   }
@@ -799,7 +800,7 @@
     return '<div class="sv2-row sv2-row-a">' + leftCard + rightCard + '</div>';
   }
 
-  // Row B: IMDb histogram (left) + a vertical stack of Plex ring + rating mix (right).
+  // Row B: rating histogram (left) + a vertical stack of Plex ring + rating mix (right).
   function statsRowBHTML(imdbScores, avgImdbN, ripped, rippableTotal, notRipped, rippedPct, ratedTop, otherCount) {
     // Histogram buckets (low → high so the AVG marker reads left → right).
     var buckets = [
@@ -832,7 +833,7 @@
     var histoCard =
       '<div class="sv2-card sv2-histo-card">' +
         '<div class="sv2-card-head">' +
-          '<span class="sv2-card-eb">IMDB RATING SPREAD</span>' +
+          '<span class="sv2-card-eb">TMDB RATING SPREAD</span>' +
           '<span class="sv2-card-eb-r">' + imdbScores.length + ' SCORED</span>' +
         '</div>' +
         '<div class="sv2-histo">' +
@@ -985,7 +986,7 @@
       '</div>';
     }
     var cards =
-      card('TOP RATED', topRated, topRated ? topRated.value.toFixed(1) + ' IMDb' : '') +
+      card('TOP RATED', topRated, topRated ? topRated.value.toFixed(1) + ' TMDB' : '') +
       card('LONGEST', longest, longest ? longest.value + ' min' : '') +
       card('NEWEST', newest, newest ? escapeHtml(newest.disc.year) : '') +
       card('OLDEST', oldest, oldest ? escapeHtml(oldest.disc.year) : '');
@@ -1172,7 +1173,7 @@
 
   // The Settings modal. Currently a single Maintenance section whose
   // "Recalculate stats" button POSTs to /api/maintenance/recalculate-stats —
-  // the in-app equivalent of `scripts/backfill-omdb.js`, for when the host
+  // the in-app equivalent of `scripts/backfill-tmdb.js`, for when the host
   // doesn't offer easy shell access.
   function settingsModalHTML(mounted) {
     var animCls = mounted ? ' no-anim' : '';
@@ -1186,12 +1187,12 @@
       var r = s.result;
       var rescued = Number(r.rescued) || 0;
       var parts = [];
-      if (rescued) parts.push(rescued + ' score' + (rescued === 1 ? '' : 's') + ' recovered from cached OMDb data');
-      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' rescored from OMDb');
-      if (r.stillEmpty) parts.push(r.stillEmpty + ' had no OMDb score');
+      if (rescued) parts.push(rescued + ' legacy IMDb score' + (rescued === 1 ? '' : 's') + ' tidied up');
+      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' rescored from TMDB');
+      if (r.stillEmpty) parts.push(r.stillEmpty + ' had no TMDB score (IMDb score kept, if any)');
       if (r.failed) parts.push(r.failed + ' lookup' + (r.failed === 1 ? '' : 's') + ' failed');
       var msg = 'Done. ' + parts.join(', ') + '.';
-      if (!rescued && !r.fixable) msg = 'Nothing to recalculate — every title with an IMDb ID already has a score.';
+      if (!rescued && !r.fixable) msg = 'Nothing to recalculate — every title TMDB can identify already has a TMDB score.';
       status = '<div class="recalc-result">' + escapeHtml(msg) + '</div>';
     }
     return '<div class="overlay top' + animCls + '" data-action="overlay" data-modal="settings">' +
@@ -1201,7 +1202,7 @@
         '<div class="step">' +
           '<div class="settings-section">' +
             '<div class="settings-section-title">Maintenance</div>' +
-            '<p class="settings-help">Older titles can be missing their IMDb score, which leaves the stats page average pinned to the same value no matter how many discs you add. Recalculating refetches OMDb data for any title with a known IMDb ID but no stored score and writes the result back.</p>' +
+            '<p class="settings-help">Titles added before the switch to TMDB carry an IMDb score instead of a TMDB one, so the stats average mixes two scales. Recalculating looks up every title with a known TMDB or IMDb ID but no TMDB score and writes the TMDB score back. Titles TMDB can’t score keep their IMDb score.</p>' +
             '<div class="settings-action-row">' +
               '<button class="btn-amber" data-action="recalculate-stats"' + (s.running ? ' disabled' : '') + '>' +
                 (s.running ? 'Recalculating…' : 'Recalculate stats') +
@@ -1216,12 +1217,11 @@
   function searchStepHTML() {
     var body = '';
     if (state.searching) {
-      body = '<div class="loading"><span class="spinner"></span> Searching OMDb…</div>';
+      body = '<div class="loading"><span class="spinner"></span> Searching TMDB…</div>';
     } else if (state.searchError) {
-      body = '<div class="err-msg">' + escapeHtml(state.searchError) + '</div>' +
-        (state.tooMany ? imdbHintHTML() : '');
+      body = '<div class="err-msg">' + escapeHtml(state.searchError) + '</div>';
     } else if (state.searched && state.results.length === 0) {
-      body = '<div class="muted-msg">No matches found.</div>';
+      body = '<div class="muted-msg">No matches found.</div>' + imdbHintHTML();
     } else if (state.results.length) {
       var more = state.totalResults > state.results.length
         ? '<div class="results-note">Showing the top ' + state.results.length + ' of ' +
@@ -1232,16 +1232,16 @@
         var thumb = has
           ? '<img class="result-thumb" src="' + escapeHtml(r.poster) + '" alt="">'
           : '<div class="result-thumb-ph">▦</div>';
-        var sel = !!state.selected[r.imdbID];
+        var sel = !!state.selected[r.tmdbID];
         // The row picks a single title (→ details step, as before); the trailing
         // + button batch-selects it for the multi-add flow. They are sibling
         // buttons so the row click and the + click never collide.
         return '<div class="result-row' + (sel ? ' selected' : '') + '">' +
-          '<button class="result-btn" data-action="pick-result" data-imdb="' + escapeHtml(r.imdbID) + '">' +
+          '<button class="result-btn" data-action="pick-result" data-tmdb="' + escapeHtml(r.tmdbID) + '">' +
             thumb +
             '<div><div class="result-title">' + escapeHtml(r.title) + '</div>' +
             '<div class="result-year">' + escapeHtml(r.year) + '</div></div></button>' +
-          '<button class="result-add' + (sel ? ' on' : '') + '" data-action="toggle-result" data-imdb="' + escapeHtml(r.imdbID) + '" title="' + (sel ? 'Selected — click to remove from batch' : 'Add to batch') + '" aria-label="' + (sel ? 'Remove from batch' : 'Add to batch') + '" aria-pressed="' + (sel ? 'true' : 'false') + '">' + (sel ? '✓' : '+') + '</button>' +
+          '<button class="result-add' + (sel ? ' on' : '') + '" data-action="toggle-result" data-tmdb="' + escapeHtml(r.tmdbID) + '" title="' + (sel ? 'Selected — click to remove from batch' : 'Add to batch') + '" aria-label="' + (sel ? 'Remove from batch' : 'Add to batch') + '" aria-pressed="' + (sel ? 'true' : 'false') + '">' + (sel ? '✓' : '+') + '</button>' +
         '</div>';
       }).join('') + '</div>';
     }
@@ -1257,8 +1257,8 @@
         '</div>' +
       '</div>' +
       '<div class="search-row">' +
-        '<input id="omdbSearch" class="search-field" placeholder="' + escapeHtml(placeholder) + '" value="' + escapeHtml(state.searchQuery) + '">' +
-        '<input id="omdbYear" class="search-year" type="text" inputmode="numeric" maxlength="4" placeholder="Year" value="' + escapeHtml(state.searchYear) + '">' +
+        '<input id="tmdbSearch" class="search-field" placeholder="' + escapeHtml(placeholder) + '" value="' + escapeHtml(state.searchQuery) + '">' +
+        '<input id="tmdbYear" class="search-year" type="text" inputmode="numeric" maxlength="4" placeholder="Year" value="' + escapeHtml(state.searchYear) + '">' +
         '<button class="btn-amber" data-action="run-search">Search</button>' +
       '</div>' + body +
       skipRowHTML() +
@@ -1277,10 +1277,10 @@
     return '<div class="skip-row"><button class="skip-link" data-action="start-manual">Skip — enter details manually</button></div>';
   }
 
-  // Shown when OMDB reports "Too many results": point the user at the IMDb-ID
+  // Shown when a title search comes back empty: point the user at the IMDb-ID
   // escape hatch (the same search box accepts an `tt…` code for a direct lookup).
   function imdbHintHTML() {
-    return '<div class="imdb-hint">Too many matches to list. Add a year above, or paste the ' +
+    return '<div class="imdb-hint">Can’t find it? Try a different year, or paste the ' +
       'title’s IMDb ID (e.g. <code>tt1175491</code>) into the search box to jump straight ' +
       'to it — find it in the title’s imdb.com URL.</div>';
   }
@@ -1304,7 +1304,7 @@
       return '<div class="multi-item">' + thumb +
         '<div class="multi-item-info"><div class="result-title">' + escapeHtml(r.title) + '</div>' +
         '<div class="result-year">' + escapeHtml(r.year) + '</div></div>' +
-        '<button class="result-add on" data-action="toggle-result" data-imdb="' + escapeHtml(r.imdbID) + '" title="Remove from batch" aria-label="Remove from batch">✕</button>' +
+        '<button class="result-add on" data-action="toggle-result" data-tmdb="' + escapeHtml(r.tmdbID) + '" title="Remove from batch" aria-label="Remove from batch">✕</button>' +
       '</div>';
     }).join('') + '</div>';
     var saveLabel = state.multiSaving
@@ -1346,7 +1346,7 @@
     var metaStrip = hasMeta
       ? '<div class="meta-strip">' +
           (f.poster ? '<img class="meta-thumb" src="' + escapeHtml(f.poster) + '" alt="">' : '') +
-          '<div><div class="meta-cap">Pulled from OMDb</div>' +
+          '<div><div class="meta-cap">Pulled from TMDB</div>' +
             '<div class="meta-line2"><span class="k">Dir.</span> ' + escapeHtml(f.director || '—') + '</div>' +
             '<div class="meta-line2"><span class="k">Cast</span> ' + escapeHtml(f.cast || '—') + '</div></div>' +
         '</div>'
@@ -1355,7 +1355,7 @@
     var has = function (k) { return fmts.indexOf(k) >= 0; };
     var fr = !!f.ripped;
     var posterNote = f.poster
-      ? '<div class="meta-cap" style="margin-top:6px;">Uploading a file overrides the OMDb poster.</div>' : '';
+      ? '<div class="meta-cap" style="margin-top:6px;">Uploading a file overrides the TMDB poster.</div>' : '';
     var fmtOpt = function (key, dotCls, selCls, label) {
       return '<button class="fmt-opt' + (has(key) ? ' ' + selCls : '') + '" data-action="form-format" data-fmt="' + key + '">' +
         '<span class="fmt-opt-dot ' + dotCls + '"></span><span class="fmt-opt-text">' + label + '</span></button>';
@@ -1416,13 +1416,13 @@
     state.results = []; state.totalResults = 0;
     state.searchQuery = ''; state.searchYear = '';
     state.searchType = 'movie';
-    state.searched = false; state.searchError = ''; state.tooMany = false;
+    state.searched = false; state.searchError = '';
     state.duplicateWarning = null;
     state.selected = {};
     state.multiForm = { formats: rememberedFormats(), ripped: false };
     state.multiSaving = false; state.multiDone = 0;
     renderModals();
-    var input = document.getElementById('omdbSearch');
+    var input = document.getElementById('tmdbSearch');
     if (input) input.focus();
   }
 
@@ -1470,9 +1470,9 @@
 
   // Preserve whatever the user has typed (uncontrolled inputs) before re-render.
   function syncSearchQueryFromDom() {
-    var input = document.getElementById('omdbSearch');
+    var input = document.getElementById('tmdbSearch');
     if (input) state.searchQuery = input.value;
-    var yearInput = document.getElementById('omdbYear');
+    var yearInput = document.getElementById('tmdbYear');
     if (yearInput) state.searchYear = yearInput.value;
   }
 
@@ -1481,36 +1481,36 @@
     var q = state.searchQuery.trim();
     if (!q) return;
     // An IMDb ID typed into the search box is a direct lookup, not a title
-    // search — the escape hatch when a title is too common to list.
+    // search — the escape hatch when a title search can't find it.
     if (/^tt\d+$/i.test(q)) return lookupByImdb(q.toLowerCase());
     var y = state.searchYear.trim();
-    state.searching = true; state.searchError = ''; state.tooMany = false;
+    state.searching = true; state.searchError = '';
     state.searched = true; state.results = []; state.totalResults = 0;
     renderModals();
-    var url = '/api/omdb/search?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(state.searchType);
+    var url = '/api/tmdb/search?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(state.searchType);
     if (/^\d{4}$/.test(y)) url += '&y=' + encodeURIComponent(y);
     api(url).then(function (data) {
       state.results = (data.results || []).map(function (r) {
-        return { imdbID: r.imdbID, title: r.title, year: r.year, poster: r.poster || '' };
+        return { tmdbID: r.tmdbID, title: r.title, year: r.year, poster: r.poster || '' };
       });
       state.totalResults = data.totalResults || state.results.length;
       state.searching = false; renderModals();
     }).catch(function (err) {
       state.searching = false;
-      state.tooMany = err.code === 'OMDB_TOO_MANY';
       state.searchError = err.message + ' — or add this disc manually below.';
       renderModals();
     });
   }
 
-  // Look a title up directly by IMDb ID (OMDB's `i` param, via the detail
-  // proxy) and jump to the details form, bypassing the result list entirely.
+  // Look a title up directly by IMDb ID (resolved server-side via TMDB's /find)
+  // and jump to the details form, bypassing the result list entirely.
   function lookupByImdb(imdbID) {
-    state.searching = true; state.searchError = ''; state.tooMany = false;
+    state.searching = true; state.searchError = '';
     state.searched = true; state.results = []; state.totalResults = 0;
     renderModals();
-    api('/api/omdb/detail/' + encodeURIComponent(imdbID)).then(function (d) {
-      applyDetailToForm(d, imdbID, null);
+    api('/api/tmdb/imdb/' + encodeURIComponent(imdbID)).then(function (d) {
+      applyDetailToForm(d, null);
+      if (!state.form.imdbID) state.form.imdbID = imdbID;
       state.searching = false; state.step = 'details'; renderModals();
     }).catch(function (err) {
       state.searching = false;
@@ -1519,23 +1519,31 @@
     });
   }
 
-  // Populate the add form from an OMDB detail payload. `r` is an optional
+  // Populate the add form from a TMDB detail payload. `r` is an optional
   // matching search-result row used to fall back on title/year/poster.
-  function applyDetailToForm(d, imdbID, r) {
+  function applyDetailToForm(d, r) {
     state.form = {
       title: d.title || (r && r.title) || '', sortTitle: '', year: (d.year || (r && r.year) || '').slice(0, 4),
       formats: state.form.formats.slice(), studio: d.studio || '', distributor: '', ripped: false,
       poster: d.poster_url || '', director: d.director || '', cast: d.cast || d.actors || '',
       plot: d.plot || '', genre: d.genre || '', runtime: d.runtime || '', rated: d.rated || '',
-      ratings: d.ratings || [], imdbRating: d.imdb_rating || '', imdbID: d.imdb_id || imdbID,
+      ratings: d.ratings || [], imdbRating: '', imdbID: d.imdb_id || '',
+      tmdbRating: d.tmdb_rating || '', tmdbID: d.tmdb_id || (r && r.tmdbID) || '',
     };
   }
 
-  function pickResult(imdbID) {
-    var r = state.results.find(function (x) { return x.imdbID === imdbID; });
+  // TMDB keys look like "movie/603"; the two parts map straight onto the
+  // detail route's /:kind/:id.
+  function tmdbDetailUrl(tmdbID) {
+    var parts = String(tmdbID).split('/');
+    return '/api/tmdb/detail/' + encodeURIComponent(parts[0]) + '/' + encodeURIComponent(parts[1] || '');
+  }
+
+  function pickResult(tmdbID) {
+    var r = state.results.find(function (x) { return x.tmdbID === tmdbID; });
     state.searching = true; renderModals();
-    api('/api/omdb/detail/' + encodeURIComponent(imdbID)).then(function (d) {
-      applyDetailToForm(d, imdbID, r);
+    api(tmdbDetailUrl(tmdbID)).then(function (d) {
+      applyDetailToForm(d, r);
       state.searching = false; state.step = 'details'; renderModals();
     }).catch(function () {
       if (r) { state.form.title = r.title; state.form.year = (r.year || '').slice(0, 4); state.form.poster = r.poster || ''; }
@@ -1552,6 +1560,7 @@
       title: d.title, sortTitle: d.sortTitle || '', year: d.year, formats: discFormats(d).slice(), studio: d.studio, distributor: d.distributor,
       ripped: d.ripped, poster: d.hasUpload ? '' : d.poster, director: d.director, cast: d.cast,
       plot: d.plot, genre: d.genre, runtime: d.runtime, rated: d.rated, ratings: d.ratings || [], imdbRating: d.imdbRating || '', imdbID: d.imdbID,
+      tmdbRating: d.tmdbRating || '', tmdbID: d.tmdbID || '',
     };
     renderModals();
   }
@@ -1575,6 +1584,8 @@
     fd.append('poster', f.poster || '');
     fd.append('ratings', JSON.stringify(f.ratings || []));
     fd.append('imdbRating', f.imdbRating || '');
+    fd.append('tmdbRating', f.tmdbRating || '');
+    fd.append('tmdbID', f.tmdbID || '');
     if (file) fd.append('image', file);
 
     var editing = state.editId;
@@ -1604,7 +1615,7 @@
   }
 
   // Build the multipart body for one disc from a batch-selected search result
-  // (`r`) enriched with its OMDB detail (`d`, may be null if the lookup failed),
+  // (`r`) enriched with its TMDB detail (`d`, may be null if the lookup failed),
   // plus the batch's shared formats / ripped choice.
   function buildDiscFormData(r, d, fmts, ripped) {
     var f = {
@@ -1617,10 +1628,11 @@
       genre: (d && d.genre) || '',
       runtime: (d && d.runtime) || '',
       rated: (d && d.rated) || '',
-      imdbID: (d && d.imdb_id) || r.imdbID || '',
+      imdbID: (d && d.imdb_id) || '',
+      tmdbID: (d && d.tmdb_id) || r.tmdbID || '',
       poster: (d && d.poster_url) || r.poster || '',
       ratings: (d && d.ratings) || [],
-      imdbRating: (d && d.imdb_rating) || '',
+      tmdbRating: (d && d.tmdb_rating) || '',
     };
     var fd = new FormData();
     ['title', 'sortTitle', 'year', 'studio', 'distributor', 'director', 'cast', 'plot', 'genre', 'runtime', 'rated', 'imdbID']
@@ -1629,12 +1641,13 @@
     fd.append('ripped', ripped ? 'true' : 'false');
     fd.append('poster', f.poster || '');
     fd.append('ratings', JSON.stringify(f.ratings || []));
-    fd.append('imdbRating', f.imdbRating || '');
+    fd.append('tmdbRating', f.tmdbRating || '');
+    fd.append('tmdbID', f.tmdbID || '');
     return fd;
   }
 
   // Add every batch-selected title in turn, sharing the format / Plex choice.
-  // Each title is enriched from its OMDB detail (best-effort) before the POST;
+  // Each title is enriched from its TMDB detail (best-effort) before the POST;
   // duplicates (409) and other failures are tallied rather than aborting the run.
   function saveMulti() {
     var items = Object.keys(state.selected).map(function (k) { return state.selected[k]; });
@@ -1659,7 +1672,7 @@
         });
       }
       var r = items[idx];
-      return api('/api/omdb/detail/' + encodeURIComponent(r.imdbID))
+      return api(tmdbDetailUrl(r.tmdbID))
         .catch(function () { return null; })
         .then(function (d) {
           return api('/api/discs', { method: 'POST', body: buildDiscFormData(r, d, fmts, ripped) })
@@ -1732,19 +1745,19 @@
         syncSearchQueryFromDom();
         state.searchType = el.dataset.val;
         state.results = []; state.totalResults = 0; state.searched = false;
-        state.searchError = ''; state.tooMany = false;
+        state.searchError = '';
         return renderModals();
       case 'start-manual': syncFormFromDom(); state.step = 'details'; return renderModals();
       case 'back-to-search': state.step = 'search'; return renderModals();
-      case 'pick-result': return pickResult(el.dataset.imdb);
+      case 'pick-result': return pickResult(el.dataset.tmdb);
       case 'toggle-result': {
         syncSearchQueryFromDom();
-        var imdb = el.dataset.imdb;
-        if (state.selected[imdb]) {
-          delete state.selected[imdb];
+        var key = el.dataset.tmdb;
+        if (state.selected[key]) {
+          delete state.selected[key];
         } else {
-          var sr = state.results.find(function (x) { return x.imdbID === imdb; });
-          if (sr) state.selected[imdb] = { imdbID: sr.imdbID, title: sr.title, year: sr.year, poster: sr.poster };
+          var sr = state.results.find(function (x) { return x.tmdbID === key; });
+          if (sr) state.selected[key] = { tmdbID: sr.tmdbID, title: sr.title, year: sr.year, poster: sr.poster };
         }
         // Removing the last batch item from the multi step drops back to search.
         if (state.step === 'multi' && Object.keys(state.selected).length === 0) state.step = 'search';
@@ -1820,7 +1833,7 @@
       if (state.addOpen) { closeAdd(); }
       else if (state.settingsOpen) { closeSettings(); }
       else if (state.detailId) { closeDetail(); }
-    } else if (e.key === 'Enter' && (e.target.id === 'omdbSearch' || e.target.id === 'omdbYear')) {
+    } else if (e.key === 'Enter' && (e.target.id === 'tmdbSearch' || e.target.id === 'tmdbYear')) {
       e.preventDefault(); runSearch();
     }
   }
