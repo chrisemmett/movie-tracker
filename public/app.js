@@ -208,8 +208,8 @@
   }
 
   // ---------- header ----------
-  function countWithFormat(f) {
-    return state.discs.filter(function (d) { return discFormats(d).indexOf(f) >= 0; }).length;
+  function countWithFormat(f, list) {
+    return (list || state.discs).filter(function (d) { return discFormats(d).indexOf(f) >= 0; }).length;
   }
   function renderHeader() {
     var total = state.discs.length;
@@ -516,14 +516,23 @@
     return ((idx + frac) / 5) * 100;
   }
 
+  // Friendly format names for stats copy (FMT_META labels are all-caps chips).
+  var FMT_NAME = { bluray: 'Blu-ray', uhd: '4K UHD', appletv: 'Apple TV' };
+
+  // The stats follow the toolbar's format filter (but not the search box or
+  // the Plex filter): with a format selected, every figure is computed over
+  // the titles owned in that format. A title owned in several formats still
+  // contributes all of them to the format donut / disc count.
   function statsHTML() {
-    var discs = state.discs;
+    var discs = state.fmt === 'all'
+      ? state.discs
+      : state.discs.filter(function (d) { return discFormats(d).indexOf(state.fmt) >= 0; });
     if (!discs.length) return emptyHTML();
 
     var total = discs.length;
-    var bluray = countWithFormat('bluray');
-    var uhd = countWithFormat('uhd');
-    var appletv = countWithFormat('appletv');
+    var bluray = countWithFormat('bluray', discs);
+    var uhd = countWithFormat('uhd', discs);
+    var appletv = countWithFormat('appletv', discs);
     // The total disc/file count sums each title's format chips, so a title
     // owned in two formats counts twice. Used as the donut center label and
     // the hero strip's "discs & files" subline.
@@ -592,7 +601,7 @@
     var studioItems = tallyTop(discs.map(function (d) { return (d.studio || '').trim(); }), 8);
 
     return [
-      statsIntroHTML(total, yearSpan),
+      statsIntroHTML(total, yearSpan, FMT_NAME[state.fmt] || ''),
       statsHeroHTML(total, bluray, uhd, appletv, formatSum, totalRuntime, runtimeDays, avgImdbN, imdbScores.length, yearSpan, oldest, newest, minYear, maxYear),
       statsRowAHTML(decades, formatSum, bluray, uhd, appletv),
       statsRowBHTML(imdbScores, avgImdbN, ripped, rippableTotal, notRipped, rippedPct, ratedTop, otherCount),
@@ -603,17 +612,18 @@
   }
 
   // Intro: eyebrow + section H1 + supporting blurb + sync chip.
-  function statsIntroHTML(total, yearSpan) {
+  // `fmtName` is the active format filter's name ('' when showing everything).
+  function statsIntroHTML(total, yearSpan, fmtName) {
     var now = new Date();
     var MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
     var stamp = 'SYNCED · ' + MONTHS[now.getMonth()] + ' ' + now.getDate() + ' ' + now.getFullYear();
-    var blurb = fmtThousands(total) + ' titles' +
+    var blurb = fmtThousands(total) + (fmtName ? ' ' + fmtName : '') + ' title' + (total === 1 ? '' : 's') +
       (yearSpan ? ' spanning ' + yearSpan + ' year' + (yearSpan === 1 ? '' : 's') + ' of cinema' : '') +
       ' — broken down by format, era, rating and the directors who keep showing up.';
     return '<section class="stats-v2">' +
       '<div class="sv2-intro">' +
         '<div class="sv2-intro-left">' +
-          '<div class="sv2-eyebrow">LIBRARY STATS</div>' +
+          '<div class="sv2-eyebrow">LIBRARY STATS' + (fmtName ? ' · ' + escapeHtml(fmtName.toUpperCase()) : '') + '</div>' +
           '<h1 class="sv2-h1">The shape of your<br>collection.</h1>' +
           '<p class="sv2-blurb">' + escapeHtml(blurb) + '</p>' +
         '</div>' +
@@ -674,7 +684,7 @@
       tile('IN THE LIBRARY', fmtThousands(total), 'title' + (total === 1 ? '' : 's'), titleSub, splitBar) +
       tile('TOTAL RUNTIME', runtimeDays, 'day' + (runtimeDays === '1.0' ? '' : 's'), runtimeSub, eq) +
       tile('AVERAGE RATING', avgDisplay, '/ 10 TMDB', 'across ' + avgSub, meter) +
-      tile('YEARS OF CINEMA', (yearSpan || '—'), 'years', spanSub, timeline) +
+      tile('YEARS OF CINEMA', (yearSpan || '—'), (yearSpan === 1 ? 'year' : 'years'), spanSub, timeline) +
     '</div>';
   }
 
@@ -1192,14 +1202,12 @@
       status = '<div class="err-msg">' + escapeHtml(s.error) + '</div>';
     } else if (s.result) {
       var r = s.result;
-      var cleared = Number(r.cleared) || 0;
       var parts = [];
-      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' scored from TMDB');
+      parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' scored');
       if (r.stillEmpty) parts.push(r.stillEmpty + ' not found or not yet rated on TMDB');
-      if (r.failed) parts.push(r.failed + ' TMDB lookup' + (r.failed === 1 ? '' : 's') + ' failed');
-      if (cleared) parts.push('old IMDb / Rotten Tomatoes / Metacritic scores removed from ' + cleared + ' title' + (cleared === 1 ? '' : 's'));
+      if (r.failed) parts.push(r.failed + ' lookup' + (r.failed === 1 ? '' : 's') + ' failed');
       var msg = 'Done. ' + parts.join(', ') + '.';
-      if (!cleared && !r.fixable) msg = 'Nothing to recalculate — every title TMDB can identify already has a TMDB score.';
+      if (!r.fixable) msg = 'Nothing to recalculate — every title already has a TMDB score.';
       status = '<div class="recalc-result">' + escapeHtml(msg) + '</div>';
     }
     return '<div class="overlay top' + animCls + '" data-action="overlay" data-modal="settings">' +
@@ -1209,7 +1217,7 @@
         '<div class="step">' +
           '<div class="settings-section">' +
             '<div class="settings-section-title">Maintenance</div>' +
-            '<p class="settings-help">Ratings come from TMDB. Titles added before the switch still carry IMDb, Rotten Tomatoes and Metacritic scores from OMDb, so the stats average mixes scales. Recalculating looks up every title without a TMDB score on TMDB (by its TMDB or IMDb ID), saves the TMDB score, then removes those old scores. Titles TMDB can’t find or hasn’t rated are left without a score.</p>' +
+            '<p class="settings-help">Ratings come from TMDB. Recalculating fetches a TMDB score for any title that’s missing one, so the stats page average covers your whole collection.</p>' +
             '<div class="settings-action-row">' +
               '<button class="btn-amber" data-action="recalculate-stats"' + (s.running ? ' disabled' : '') + '>' +
                 (s.running ? 'Recalculating…' : 'Recalculate stats') +
@@ -1228,7 +1236,7 @@
     } else if (state.searchError) {
       body = '<div class="err-msg">' + escapeHtml(state.searchError) + '</div>';
     } else if (state.searched && state.results.length === 0) {
-      body = '<div class="muted-msg">No matches found.</div>' + imdbHintHTML();
+      body = '<div class="muted-msg">No matches found.</div>' + idHintHTML();
     } else if (state.results.length) {
       var more = state.totalResults > state.results.length
         ? '<div class="results-note">Showing the top ' + state.results.length + ' of ' +
@@ -1255,7 +1263,7 @@
     var typeSeg = function (val, label) {
       return '<button class="seg-btn' + (state.searchType === val ? ' active' : '') + '" data-action="set-search-type" data-val="' + val + '">' + label + '</button>';
     };
-    var placeholder = (state.searchType === 'series' ? 'Search a TV series title' : 'Search a movie title') + ' or IMDb ID…';
+    var placeholder = (state.searchType === 'series' ? 'Search a TV series title' : 'Search a movie title') + ' or TMDB ID…';
     return '<div class="step">' +
       '<div class="search-type-row">' +
         '<div class="segmented">' +
@@ -1284,12 +1292,12 @@
     return '<div class="skip-row"><button class="skip-link" data-action="start-manual">Skip — enter details manually</button></div>';
   }
 
-  // Shown when a title search comes back empty: point the user at the IMDb-ID
-  // escape hatch (the same search box accepts an `tt…` code for a direct lookup).
-  function imdbHintHTML() {
-    return '<div class="imdb-hint">Can’t find it? Try a different year, or paste the ' +
-      'title’s IMDb ID (e.g. <code>tt1175491</code>) into the search box to jump straight ' +
-      'to it — find it in the title’s imdb.com URL.</div>';
+  // Shown when a title search comes back empty: point the user at the TMDB-ID
+  // escape hatch (the same search box accepts a TMDB ID or link).
+  function idHintHTML() {
+    return '<div class="id-hint">Can’t find it? Try a different year, or paste the ' +
+      'title’s TMDB ID (e.g. <code>603</code>) or its themoviedb.org link into the search ' +
+      'box — the ID is the number in the link.</div>';
   }
 
   // Multi-add step: one shared format + Plex-status choice applied to every
@@ -1483,24 +1491,46 @@
     if (yearInput) state.searchYear = yearInput.value;
   }
 
+  // Recognise an explicit TMDB reference in the search box: a TMDB URL
+  // (themoviedb.org/movie/603-the-matrix) or a "movie/603" / "tv/1399" key.
+  // Returns the "<kind>/<id>" key, or null.
+  function parseTmdbRef(q) {
+    var m = /themoviedb\.org\/(movie|tv)\/(\d+)/i.exec(q) || /^(movie|tv)\/(\d+)$/i.exec(q);
+    return m ? m[1].toLowerCase() + '/' + m[2] : null;
+  }
+
   function runSearch() {
     syncSearchQueryFromDom();
     var q = state.searchQuery.trim();
     if (!q) return;
-    // An IMDb ID typed into the search box is a direct lookup, not a title
-    // search — the escape hatch when a title search can't find it.
-    if (/^tt\d+$/i.test(q)) return lookupByImdb(q.toLowerCase());
+    // A TMDB URL or key is a direct lookup, not a title search.
+    var ref = parseTmdbRef(q);
+    if (ref) return lookupByTmdb(ref);
     var y = state.searchYear.trim();
     state.searching = true; state.searchError = '';
     state.searched = true; state.results = []; state.totalResults = 0;
     renderModals();
     var url = '/api/tmdb/search?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(state.searchType);
     if (/^\d{4}$/.test(y)) url += '&y=' + encodeURIComponent(y);
-    api(url).then(function (data) {
-      state.results = (data.results || []).map(function (r) {
+    // A bare number may be a TMDB ID or a title ("1917", "2012"), so run the
+    // title search AND look the number up as an ID of the selected type; an
+    // ID match is listed first.
+    var idKey = /^\d+$/.test(q) ? (state.searchType === 'series' ? 'tv/' : 'movie/') + q : null;
+    var idLookup = idKey
+      ? api(tmdbDetailUrl(idKey)).then(function (d) {
+          return { tmdbID: d.tmdb_id, title: d.title || '', year: d.year || '', poster: d.poster_url || '' };
+        }).catch(function () { return null; })
+      : Promise.resolve(null);
+    Promise.all([api(url), idLookup]).then(function (out) {
+      var data = out[0], idHit = out[1];
+      var results = (data.results || []).map(function (r) {
         return { tmdbID: r.tmdbID, title: r.title, year: r.year, poster: r.poster || '' };
       });
-      state.totalResults = data.totalResults || state.results.length;
+      if (idHit) {
+        results = [idHit].concat(results.filter(function (r) { return r.tmdbID !== idHit.tmdbID; }));
+      }
+      state.results = results;
+      state.totalResults = Math.max(data.totalResults || 0, results.length);
       state.searching = false; renderModals();
     }).catch(function (err) {
       state.searching = false;
@@ -1509,19 +1539,18 @@
     });
   }
 
-  // Look a title up directly by IMDb ID (resolved server-side via TMDB's /find)
-  // and jump to the details form, bypassing the result list entirely.
-  function lookupByImdb(imdbID) {
+  // Look a title up directly by TMDB key and jump to the details form,
+  // bypassing the result list entirely.
+  function lookupByTmdb(tmdbID) {
     state.searching = true; state.searchError = '';
     state.searched = true; state.results = []; state.totalResults = 0;
     renderModals();
-    api('/api/tmdb/imdb/' + encodeURIComponent(imdbID)).then(function (d) {
+    api(tmdbDetailUrl(tmdbID)).then(function (d) {
       applyDetailToForm(d, null);
-      if (!state.form.imdbID) state.form.imdbID = imdbID;
       state.searching = false; state.step = 'details'; renderModals();
     }).catch(function (err) {
       state.searching = false;
-      state.searchError = err.message + ' — check the IMDb ID, or add this disc manually below.';
+      state.searchError = err.message + ' — check the TMDB link or ID, or add this disc manually below.';
       renderModals();
     });
   }

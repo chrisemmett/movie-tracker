@@ -26,8 +26,9 @@ cover art, and enrich each entry with data pulled from
   working even if TMDB is down. Falls back to a generated house-style cover when
   no image exists
 - **TMDB search-and-pick on add**: search by title for either a movie or a TV
-  series (with an optional year to narrow broad searches, or paste an IMDb ID
-  like `tt1175491` to look a title up directly), choose the match, and details
+  series (with an optional year to narrow broad searches, or paste a TMDB ID
+  like `603`, or a themoviedb.org link, to look a title up directly), choose
+  the match, and details
   (studio, director, cast, plot, genre, runtime, US certification, language,
   country, and the TMDB user score) are fetched and saved locally so they
   don't depend on TMDB later
@@ -169,7 +170,6 @@ A single `movies` table. Each row is a disc:
 | DELETE | `/api/discs/:id` | delete (also removes its uploaded image) |
 | GET | `/api/tmdb/search?q=&type=&y=` | proxied TMDB title search (`type` is `movie` or `series`, default `movie`; optional 4-digit `y` year narrows results). Returns `{ results, totalResults }`; TMDB returns the top 20 per page |
 | GET | `/api/tmdb/detail/:kind/:id` | proxied TMDB detail lookup (`kind` is `movie` or `tv`) |
-| GET | `/api/tmdb/imdb/:imdbID` | TMDB detail lookup by IMDb id |
 | POST | `/api/maintenance/recalculate-stats` | rescore titles missing a TMDB score |
 
 ## Configuration

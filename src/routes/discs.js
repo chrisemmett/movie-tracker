@@ -174,20 +174,6 @@ router.get('/api/tmdb/detail/:kind/:id', async (req, res) => {
   }
 });
 
-// Direct lookup by IMDb id ("tt0133093") — resolves via TMDB's /find.
-router.get('/api/tmdb/imdb/:imdbID', async (req, res) => {
-  try {
-    if (!/^tt\d+$/i.test(req.params.imdbID)) {
-      return res.status(400).json({ error: 'Not an IMDb id' });
-    }
-    const key = await tmdb.findByImdb(req.params.imdbID.toLowerCase());
-    if (!key) return res.status(404).json({ error: 'TMDB has no title with that IMDb id' });
-    res.json(await tmdb.detail(key));
-  } catch (err) {
-    res.status(err.status || 500).json({ error: err.message });
-  }
-});
-
 // ---- Discs collection ----
 
 router.get('/api/discs', async (req, res, next) => {
