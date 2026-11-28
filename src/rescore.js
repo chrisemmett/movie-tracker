@@ -2,7 +2,7 @@
 // OMDB carry an IMDb id and an IMDb score but no TMDB score; this resolves each
 // one to TMDB (via `tmdb_id` if known, else `/find` on `imdb_id`) and writes
 // back `tmdb_id`, `tmdb_rating`, `tmdb_raw`, and a TMDB entry in `ratings`.
-// `stripLegacyScores()` then removes the OMDB-era IMDb and Metacritic scores.
+// `stripLegacyScores()` then removes every OMDB-era score, leaving TMDB only.
 //
 // Shared by POST /api/maintenance/recalculate-stats and
 // scripts/backfill-tmdb.js. Idempotent: it only targets rows still missing a
@@ -96,33 +96,33 @@ async function rescoreFromTmdb(pool, { limit = Infinity, delayMs, onRow } = {}) 
   return { fixed, stillEmpty, failed, remaining: rows.length - targets.length };
 }
 
-// Score sources removed by `stripLegacyScores()`. Rotten Tomatoes entries are
-// deliberately left alone.
-const LEGACY_SOURCE = /imdb|internet movie|metacritic/i;
+// Remove every OMDB-era score from every row — IMDb, Rotten Tomatoes and
+// Metacritic — so TMDB is the only score left: keep only TMDB entries in
+// `ratings`, clear `imdb_rating`, and clear `omdb_raw` (the archived OMDB
+// payload, which carries those scores too; every other field in it already
+// lives in its own column). `imdb_id` is an identifier, not a score, and is
+// kept so titles can still be matched on TMDB. Idempotent. Returns the number
+// of rows changed.
+const isTmdb = (r) => /tmdb/i.test((r && r.source) || '');
 
-// Remove OMDB-era IMDb and Metacritic scores from every row: drop those
-// entries from `ratings`, clear `imdb_rating`, and clear `omdb_raw` (the
-// archived OMDB payload, which also carries both scores; every other field in
-// it already lives in its own column). `imdb_id` is an identifier, not a
-// score, and is kept so titles can still be matched on TMDB. Idempotent.
-// Returns the number of rows changed.
 async function stripLegacyScores(pool) {
   const [rows] = await pool.query(
-    `SELECT id, ratings FROM movies
-      WHERE imdb_rating IS NOT NULL
-         OR omdb_raw IS NOT NULL
-         OR JSON_SEARCH(LOWER(ratings), 'one', '%imdb%', NULL, '$[*].source') IS NOT NULL
-         OR JSON_SEARCH(LOWER(ratings), 'one', '%internet movie%', NULL, '$[*].source') IS NOT NULL
-         OR JSON_SEARCH(LOWER(ratings), 'one', '%metacritic%', NULL, '$[*].source') IS NOT NULL`
+    `SELECT id, ratings, imdb_rating, omdb_raw IS NOT NULL AS has_omdb FROM movies
+      WHERE imdb_rating IS NOT NULL OR omdb_raw IS NOT NULL
+         OR (ratings IS NOT NULL AND JSON_LENGTH(ratings) > 0)`
   );
+  let changed = 0;
   for (const row of rows) {
-    const ratings = parseRatings(row.ratings).filter((r) => !LEGACY_SOURCE.test(r.source || ''));
+    const all = parseRatings(row.ratings);
+    const kept = all.filter(isTmdb);
+    if (kept.length === all.length && row.imdb_rating == null && !Number(row.has_omdb)) continue;
     await pool.query(
       'UPDATE movies SET ratings = ?, imdb_rating = NULL, omdb_raw = NULL WHERE id = ?',
-      [JSON.stringify(ratings), row.id]
+      [JSON.stringify(kept), row.id]
     );
+    changed++;
   }
-  return rows.length;
+  return changed;
 }
 
 module.exports = { summarize, rescoreFromTmdb, stripLegacyScores };

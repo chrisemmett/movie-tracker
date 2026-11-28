@@ -6,7 +6,7 @@
  * no TMDB score, so the stats average would mix two scales. This resolves each
  * one to TMDB (by its stored tmdb_id, else via TMDB's /find on imdb_id) and
  * writes back tmdb_id, tmdb_rating, tmdb_raw and a TMDB entry in `ratings`,
- * then removes the OMDB-era IMDb and Metacritic scores from every row.
+ * then removes every OMDB-era score (IMDb, Rotten Tomatoes, Metacritic).
  * Same logic as Settings → "Recalculate stats" (see src/rescore.js).
  *
  * Usage (inside the app container, which has DB env + TMDB_API_KEY):
@@ -40,7 +40,7 @@ async function main() {
   }
   if (!fixable) {
     const cleared = await stripLegacyScores(pool);
-    console.log(`Nothing to rescore. Removed IMDb/Metacritic scores from ${cleared} titles. Done.`);
+    console.log(`Nothing to rescore. Removed old OMDb scores from ${cleared} titles. Done.`);
     return pool.end();
   }
 
@@ -58,7 +58,7 @@ async function main() {
   const cleared = remaining ? 0 : await stripLegacyScores(pool);
   console.log(
     `\nDone. ${fixed} scored, ${stillEmpty} had no TMDB score, ${failed} failed, ` +
-    `IMDb/Metacritic scores removed from ${cleared} titles.` +
+    `old OMDb scores removed from ${cleared} titles.` +
     (remaining ? ` (${remaining} left — re-run to continue.)` : '')
   );
   await pool.end();

@@ -315,8 +315,8 @@ router.patch('/api/discs/:id/ripped', async (req, res, next) => {
 // On-demand counterpart to `scripts/backfill-tmdb.js`. Two passes:
 //  1. Rescore every title missing a TMDB score from TMDB (see src/rescore.js).
 //     Rate-limited via `BACKFILL_DELAY_MS` (default 150 ms).
-//  2. Remove OMDB-era IMDb and Metacritic scores from every row
-//     (`stripLegacyScores()`), so TMDB is the only score source left.
+//  2. Remove every OMDB-era score (IMDb, Rotten Tomatoes, Metacritic) from
+//     every row (`stripLegacyScores()`), so TMDB is the only score left.
 // Idempotent. Returns a summary the Settings page surfaces to the user.
 router.post('/api/maintenance/recalculate-stats', async (req, res, next) => {
   try {

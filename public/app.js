@@ -1104,10 +1104,12 @@
     var metaLine = [d.year, d.runtime, d.rated].filter(Boolean).join('   ·   ') || '—';
     // The TMDB score always leads the ratings row, built from the dedicated
     // `tmdbRating` field so it shows even when the `ratings` array predates it
-    // (e.g. a title saved before the move to TMDB). Any TMDB entry in the
-    // array is dropped to avoid showing it twice.
-    var ratings = (d.ratings || []).filter(function (r) { return !/tmdb/i.test(r.source || ''); });
-    if (parseFloat(d.tmdbRating) > 0) ratings.unshift({ source: 'TMDB', value: d.tmdbRating + '/10' });
+    // (e.g. a title saved before the move to TMDB). TMDB is the only score
+    // source shown; older IMDb / Rotten Tomatoes / Metacritic entries are
+    // ignored (Recalculate stats deletes them).
+    var ratings = parseFloat(d.tmdbRating) > 0
+      ? [{ source: 'TMDB', value: d.tmdbRating + '/10' }]
+      : (d.ratings || []).filter(function (r) { return /tmdb/i.test(r.source || ''); });
 
     var del = state.confirmDelete
       ? '<span class="confirm-text">Sure?</span>' +
@@ -1195,7 +1197,7 @@
       parts.push(r.fixed + ' title' + (r.fixed === 1 ? '' : 's') + ' scored from TMDB');
       if (r.stillEmpty) parts.push(r.stillEmpty + ' not found or not yet rated on TMDB');
       if (r.failed) parts.push(r.failed + ' TMDB lookup' + (r.failed === 1 ? '' : 's') + ' failed');
-      if (cleared) parts.push('old IMDb / Metacritic scores removed from ' + cleared + ' title' + (cleared === 1 ? '' : 's'));
+      if (cleared) parts.push('old IMDb / Rotten Tomatoes / Metacritic scores removed from ' + cleared + ' title' + (cleared === 1 ? '' : 's'));
       var msg = 'Done. ' + parts.join(', ') + '.';
       if (!cleared && !r.fixable) msg = 'Nothing to recalculate — every title TMDB can identify already has a TMDB score.';
       status = '<div class="recalc-result">' + escapeHtml(msg) + '</div>';
@@ -1207,7 +1209,7 @@
         '<div class="step">' +
           '<div class="settings-section">' +
             '<div class="settings-section-title">Maintenance</div>' +
-            '<p class="settings-help">Ratings come from TMDB. Titles added before the switch still carry IMDb and Metacritic scores from OMDb, so the stats average mixes scales. Recalculating looks up every title without a TMDB score on TMDB (by its TMDB or IMDb ID), saves the TMDB score, then removes the old IMDb and Metacritic scores. Titles TMDB can’t find or hasn’t rated are left without a score.</p>' +
+            '<p class="settings-help">Ratings come from TMDB. Titles added before the switch still carry IMDb, Rotten Tomatoes and Metacritic scores from OMDb, so the stats average mixes scales. Recalculating looks up every title without a TMDB score on TMDB (by its TMDB or IMDb ID), saves the TMDB score, then removes those old scores. Titles TMDB can’t find or hasn’t rated are left without a score.</p>' +
             '<div class="settings-action-row">' +
               '<button class="btn-amber" data-action="recalculate-stats"' + (s.running ? ' disabled' : '') + '>' +
                 (s.running ? 'Recalculating…' : 'Recalculate stats') +
