@@ -1,7 +1,7 @@
 const express = require('express');
 const { getPool } = require('../db');
 const tmdb = require('../tmdb');
-const { summarize, rescoreFromTmdb } = require('../rescore');
+const { summarize, rescoreFromTmdb, stripLegacyScores } = require('../rescore');
 const { upload, removeImage, downloadImage } = require('../upload');
 
 const router = express.Router();
@@ -313,48 +313,20 @@ router.patch('/api/discs/:id/ripped', async (req, res, next) => {
 });
 
 // On-demand counterpart to `scripts/backfill-tmdb.js`. Two passes:
-//  1. Offline tidy-up of legacy IMDb scores (kept as the fallback score for
-//     titles TMDB can't rate): promote any IMDb value stashed in the `ratings`
-//     JSON into `imdb_rating`, and null out '' / 'N/A'.
-//  2. Rescore every title missing a TMDB score from TMDB (see src/rescore.js),
-//     so the stats average sits on one scale. Rate-limited via
-//     `BACKFILL_DELAY_MS` (default 150 ms).
+//  1. Rescore every title missing a TMDB score from TMDB (see src/rescore.js).
+//     Rate-limited via `BACKFILL_DELAY_MS` (default 150 ms).
+//  2. Remove OMDB-era IMDb and Metacritic scores from every row
+//     (`stripLegacyScores()`), so TMDB is the only score source left.
 // Idempotent. Returns a summary the Settings page surfaces to the user.
 router.post('/api/maintenance/recalculate-stats', async (req, res, next) => {
   try {
     const pool = getPool();
-
-    const [rescueResult] = await pool.query(
-      `UPDATE movies
-          SET imdb_rating = SUBSTRING_INDEX(
-            JSON_UNQUOTE(JSON_EXTRACT(
-              ratings,
-              REPLACE(
-                JSON_UNQUOTE(JSON_SEARCH(LOWER(ratings), 'one', '%imdb%', NULL, '$[*].source')),
-                '.source', '.value'
-              )
-            )),
-            '/',
-            1
-          )
-        WHERE (imdb_rating IS NULL OR TRIM(imdb_rating) IN ('', 'N/A'))
-          AND ratings IS NOT NULL
-          AND JSON_LENGTH(ratings) > 0
-          AND JSON_SEARCH(LOWER(ratings), 'one', '%imdb%', NULL, '$[*].source') IS NOT NULL`
-    );
-    const rescued = rescueResult.affectedRows || 0;
-    await pool.query(
-      `UPDATE movies
-          SET imdb_rating = NULL
-        WHERE TRIM(IFNULL(imdb_rating, '')) IN ('', 'N/A')`
-    );
-
     const { total, missing, fixable } = await summarize(pool);
-    if (!fixable) {
-      return res.json({ total, missing, fixable, rescued, fixed: 0, stillEmpty: 0, failed: 0 });
-    }
-    const { fixed, stillEmpty, failed } = await rescoreFromTmdb(pool);
-    res.json({ total, missing, fixable, rescued, fixed, stillEmpty, failed });
+    const { fixed, stillEmpty, failed } = fixable
+      ? await rescoreFromTmdb(pool)
+      : { fixed: 0, stillEmpty: 0, failed: 0 };
+    const cleared = await stripLegacyScores(pool);
+    res.json({ total, missing, fixable, fixed, stillEmpty, failed, cleared });
   } catch (err) {
     next(err);
   }
