@@ -472,7 +472,14 @@ The whole frontend is one IIFE with no framework. Key pieces:
   each row (`statsIntroHTML`, `statsHeroHTML`, `statsRowAHTML`,
   `statsRowBHTML`, `statsTreemapHTML`, `statsHighlightsHTML`,
   `statsRowEHTML`). All data is aggregated in-browser; no server endpoint
-  feeds it. Every rating figure (average tile, histogram, "Top rated") scores
+  feeds it. The dashboard follows the toolbar's **format filter** (not the
+  search box or the Plex filter): with a format selected, `statsHTML()`
+  computes every figure over only the titles owned in that format, the intro
+  eyebrow reads `LIBRARY STATS · <FORMAT>` and the blurb names it (e.g. "2 4K
+  UHD titles…"), and an empty selection renders the shared `emptyHTML()`. A
+  title owned in several formats still contributes all of them to the format
+  donut and the discs & files count. `countWithFormat(f, list)` takes the
+  filtered list. Every rating figure (average tile, histogram, "Top rated") scores
   each disc via `discScore()`: the TMDB score (`tmdbRating`) if present, else
   the legacy IMDb score (`imdbRating`, then the IMDb entry in `ratings`) for
   OMDB-era titles not yet recalculated. Labels read "TMDB" (`/ 10 TMDB`,
@@ -737,7 +744,8 @@ When you add a feature:
 
 ---
 
-*Last revised: 2026-11-28 (Add-flow search box now takes a title or a TMDB
+*Last revised: 2026-11-28 (Stats view now follows the toolbar's format
+filter, with the format named in the intro. Previous: add-flow search box now takes a title or a TMDB
 ID / themoviedb.org link instead of an IMDb ID (`parseTmdbRef()`,
 `lookupByTmdb()`, `.id-hint`); the `/api/tmdb/imdb/:imdbID` route was removed.
 Previous: Settings → Maintenance copy trimmed to one

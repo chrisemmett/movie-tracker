@@ -208,8 +208,8 @@
   }
 
   // ---------- header ----------
-  function countWithFormat(f) {
-    return state.discs.filter(function (d) { return discFormats(d).indexOf(f) >= 0; }).length;
+  function countWithFormat(f, list) {
+    return (list || state.discs).filter(function (d) { return discFormats(d).indexOf(f) >= 0; }).length;
   }
   function renderHeader() {
     var total = state.discs.length;
@@ -516,14 +516,23 @@
     return ((idx + frac) / 5) * 100;
   }
 
+  // Friendly format names for stats copy (FMT_META labels are all-caps chips).
+  var FMT_NAME = { bluray: 'Blu-ray', uhd: '4K UHD', appletv: 'Apple TV' };
+
+  // The stats follow the toolbar's format filter (but not the search box or
+  // the Plex filter): with a format selected, every figure is computed over
+  // the titles owned in that format. A title owned in several formats still
+  // contributes all of them to the format donut / disc count.
   function statsHTML() {
-    var discs = state.discs;
+    var discs = state.fmt === 'all'
+      ? state.discs
+      : state.discs.filter(function (d) { return discFormats(d).indexOf(state.fmt) >= 0; });
     if (!discs.length) return emptyHTML();
 
     var total = discs.length;
-    var bluray = countWithFormat('bluray');
-    var uhd = countWithFormat('uhd');
-    var appletv = countWithFormat('appletv');
+    var bluray = countWithFormat('bluray', discs);
+    var uhd = countWithFormat('uhd', discs);
+    var appletv = countWithFormat('appletv', discs);
     // The total disc/file count sums each title's format chips, so a title
     // owned in two formats counts twice. Used as the donut center label and
     // the hero strip's "discs & files" subline.
@@ -592,7 +601,7 @@
     var studioItems = tallyTop(discs.map(function (d) { return (d.studio || '').trim(); }), 8);
 
     return [
-      statsIntroHTML(total, yearSpan),
+      statsIntroHTML(total, yearSpan, FMT_NAME[state.fmt] || ''),
       statsHeroHTML(total, bluray, uhd, appletv, formatSum, totalRuntime, runtimeDays, avgImdbN, imdbScores.length, yearSpan, oldest, newest, minYear, maxYear),
       statsRowAHTML(decades, formatSum, bluray, uhd, appletv),
       statsRowBHTML(imdbScores, avgImdbN, ripped, rippableTotal, notRipped, rippedPct, ratedTop, otherCount),
@@ -603,17 +612,18 @@
   }
 
   // Intro: eyebrow + section H1 + supporting blurb + sync chip.
-  function statsIntroHTML(total, yearSpan) {
+  // `fmtName` is the active format filter's name ('' when showing everything).
+  function statsIntroHTML(total, yearSpan, fmtName) {
     var now = new Date();
     var MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV','DEC'];
     var stamp = 'SYNCED · ' + MONTHS[now.getMonth()] + ' ' + now.getDate() + ' ' + now.getFullYear();
-    var blurb = fmtThousands(total) + ' titles' +
+    var blurb = fmtThousands(total) + (fmtName ? ' ' + fmtName : '') + ' title' + (total === 1 ? '' : 's') +
       (yearSpan ? ' spanning ' + yearSpan + ' year' + (yearSpan === 1 ? '' : 's') + ' of cinema' : '') +
       ' — broken down by format, era, rating and the directors who keep showing up.';
     return '<section class="stats-v2">' +
       '<div class="sv2-intro">' +
         '<div class="sv2-intro-left">' +
-          '<div class="sv2-eyebrow">LIBRARY STATS</div>' +
+          '<div class="sv2-eyebrow">LIBRARY STATS' + (fmtName ? ' · ' + escapeHtml(fmtName.toUpperCase()) : '') + '</div>' +
           '<h1 class="sv2-h1">The shape of your<br>collection.</h1>' +
           '<p class="sv2-blurb">' + escapeHtml(blurb) + '</p>' +
         '</div>' +
@@ -674,7 +684,7 @@
       tile('IN THE LIBRARY', fmtThousands(total), 'title' + (total === 1 ? '' : 's'), titleSub, splitBar) +
       tile('TOTAL RUNTIME', runtimeDays, 'day' + (runtimeDays === '1.0' ? '' : 's'), runtimeSub, eq) +
       tile('AVERAGE RATING', avgDisplay, '/ 10 TMDB', 'across ' + avgSub, meter) +
-      tile('YEARS OF CINEMA', (yearSpan || '—'), 'years', spanSub, timeline) +
+      tile('YEARS OF CINEMA', (yearSpan || '—'), (yearSpan === 1 ? 'year' : 'years'), spanSub, timeline) +
     '</div>';
   }
 
